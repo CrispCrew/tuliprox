@@ -1,23 +1,28 @@
 use crate::{
     app::components::{
         convert_bool_to_chip_style, make_translated_header_callback, AppIcon, BatchInputContentView, Chip,
-        EpgConfigView, HideContent, IconButton, InputHeaders, InputOptions, InputTypeView, RevealContent, Table,
-        TableDefinition,
+        EpgConfigView, HideContent, IconButton, InputHeaders, InputOptions, InputTypeView, RevealContent,
+        StatusContext, Table, TableDefinition,
     },
     html_if,
     i18n::use_translation,
 };
 use shared::{
-    model::{ConfigInputAliasDto, ConfigInputDto, SortOrder},
-    utils::unix_ts_to_str,
+    model::{ConfigInputAliasDto, ConfigInputDto, InputAccountSlotDto, SortOrder},
+    utils::{current_time_secs, unix_ts_to_str},
 };
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 use yew::prelude::*;
 
 crate::app::components::define_table_columns! {
     enum InputColumn {
         Enabled => ("enabled", "LABEL.ENABLED"),
         Name => ("name", "LABEL.NAME") { can_hide: false },
+        ConnectionsInUse => ("connections_in_use", "LABEL.CONNECTIONS_IN_USE"),
         InputType => ("input_type", "LABEL.INPUT_TYPE"),
         Url => ("url", "LABEL.URL"),
         Username => ("username", "LABEL.USERNAME"),
@@ -56,10 +61,40 @@ pub fn visible_input_rows(rows: &[Rc<InputRow>], collapsed: &HashSet<u16>) -> Ve
         .collect()
 }
 
+/// `used / limit` over `slots`. Only usable accounts add to the limit, a disabled or expired one
+/// takes no new streams; its running streams still count as used. A usable account with the limit
+/// `0` is unlimited and makes the sum unlimited.
+fn connections_label<'a>(
+    slots: impl Iterator<Item = InputAccountSlotDto<'a>>,
+    connections: &BTreeMap<Arc<str>, usize>,
+    now_secs: i64,
+) -> String {
+    let (mut used, mut limit, mut usable, mut unlimited) = (0_usize, 0_usize, false, false);
+    for slot in slots {
+        used += connections.get(slot.name).copied().unwrap_or(0);
+        if slot.is_usable_at(now_secs) {
+            usable = true;
+            unlimited |= slot.max_connections == 0;
+            limit += usize::from(slot.max_connections);
+        }
+    }
+    if unlimited {
+        format!("{used} / ∞")
+    } else if usable || used > 0 {
+        format!("{used} / {limit}")
+    } else {
+        "-".to_string()
+    }
+}
+
 #[component]
 pub fn InputTable(props: &InputTableProps) -> Html {
     let translate = use_translation();
     let columns = use_memo((), |()| InputColumn::columns());
+    // Live counts per account name; `None` until the server status arrived.
+    let connections = use_context::<StatusContext>()
+        .and_then(|ctx| ctx.status)
+        .map(|status| status.active_provider_connections.clone().unwrap_or_default());
     let collapsed = use_state(HashSet::<u16>::new);
     let toggle_collapse = {
         let collapsed = collapsed.clone();
@@ -81,6 +116,8 @@ pub fn InputTable(props: &InputTableProps) -> Html {
         let translator = translate.clone();
         let collapsed_set = collapsed_set.clone();
         let toggle_collapse = toggle_collapse.clone();
+        let connections = connections.clone();
+        let now_secs = i64::try_from(current_time_secs()).unwrap_or(i64::MAX);
         Callback::<(usize, usize, Rc<InputRow>), Html>::from(move |(_row, col, input): (usize, usize, Rc<InputRow>)| {
             match &*input {
                 InputRow::Input(dto) => match InputColumn::from_index(col) {
@@ -118,6 +155,23 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                             }
                         }
                     }
+                    Some(InputColumn::ConnectionsInUse) => match connections.as_ref() {
+                        Some(connections) if !dto.input_type.is_staged() => {
+                            let total = connections_label(dto.account_slots(), connections, now_secs);
+                            if dto.aliases.as_ref().is_none_or(Vec::is_empty) {
+                                html! { total }
+                            } else {
+                                let own = connections_label(dto.account_slots().take(1), connections, now_secs);
+                                html! {
+                                    <div class="tp__input-table__connections">
+                                        <strong>{ total }</strong>
+                                        <small>{ format!("{}: {own}", translator.t("LABEL.MAIN_LOGIN")) }</small>
+                                    </div>
+                                }
+                            }
+                        }
+                        _ => html! {},
+                    },
                     Some(InputColumn::InputType) => html! { <InputTypeView input_type={dto.input_type}/> },
                     Some(InputColumn::Url) => html! { if dto.input_type.is_batch() {
                         <RevealContent preview={html!{dto.url.as_str()}}><BatchInputContentView input={ dto.clone() } /></RevealContent>
@@ -164,7 +218,7 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                         .map_or_else(|| html! { <AppIcon name="Unlimited" /> }, |s| html! { { s } }),
                     _ => html! {""},
                 },
-                InputRow::Alias(alias, _dto) => match InputColumn::from_index(col) {
+                InputRow::Alias(alias, dto) => match InputColumn::from_index(col) {
                     Some(InputColumn::Enabled) => html! {
                         <Chip class={format!("{} tp__input-table__alias", convert_bool_to_chip_style(alias.enabled).map_or("alias", |s| if s == "active" { "alias" } else {"inactive"} )) }
                          label={if alias.enabled {translator.t("LABEL.ALIAS")} else { translator.t("LABEL.DISABLED")} }
@@ -173,6 +227,13 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                     Some(InputColumn::Name) => html! {
                         <span class="tp__input-table__alias-name">{ alias.name.as_ref() }</span>
                     },
+                    Some(InputColumn::ConnectionsInUse) => connections.as_ref().map_or_else(
+                        || html! {},
+                        |connections| {
+                            let slots = dto.account_slots().filter(|slot| !slot.is_root && *slot.name == alias.name);
+                            html! { connections_label(slots, connections, now_secs) }
+                        },
+                    ),
                     Some(InputColumn::Url) => html! { alias.url.as_str() },
                     Some(InputColumn::Username) => alias.username.as_ref().map_or_else(|| html! {}, |u| html! {u}),
                     Some(InputColumn::Password) => alias
@@ -201,7 +262,7 @@ pub fn InputTable(props: &InputTableProps) -> Html {
 
         let on_sort = on_sort.clone();
 
-        use_memo((props.inputs.clone(), collapsed_set.clone()), |(inputs, collapsed)| {
+        use_memo((props.inputs.clone(), collapsed_set.clone(), connections), |(inputs, collapsed, _)| {
             let list = visible_input_rows(inputs.as_deref().unwrap_or_default(), collapsed);
             {
                 Rc::new(TableDefinition::<InputRow> {

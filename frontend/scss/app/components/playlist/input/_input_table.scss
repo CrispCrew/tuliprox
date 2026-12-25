@@ -6,6 +6,14 @@
   .tp__icon-button {
      width: 2rem;
   }
+  &__connections {
+    display: flex;
+    flex-flow: column;
+    white-space: nowrap;
+    small {
+      color: var(--theme-text-muted);
+    }
+  }
   &__alias {
     margin-left: var(--margin-default);
   }

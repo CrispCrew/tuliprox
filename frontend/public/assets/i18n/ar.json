@@ -1448,6 +1448,8 @@
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "قبول شهادات SSL غير الآمنة",
     "ACTIVE": "نشط",
     "ACTIVE_PROVIDER_CONNECTIONS": "اتصالات المزود النشطة",
+    "CONNECTIONS_IN_USE": "Connections in use",
+    "MAIN_LOGIN": "Main login",
     "ACTIVE_USER": "المستخدم النشط",
     "ACTIVE_USERS": "المستخدمون النشطون",
     "ACTIVE_USER_CONNECTIONS": "اتصالات المستخدم النشطة",

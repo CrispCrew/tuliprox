@@ -1455,6 +1455,8 @@
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "Accept Insecure SSL Certificates",
     "ACTIVE": "Active",
     "ACTIVE_PROVIDER_CONNECTIONS": "Active provider connections",
+    "CONNECTIONS_IN_USE": "Connections in use",
+    "MAIN_LOGIN": "Main login",
     "ACTIVE_USER": "Active User",
     "ACTIVE_USERS": "Active users",
     "ACTIVE_USER_CONNECTIONS": "Active user connections",

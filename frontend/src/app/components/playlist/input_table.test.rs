@@ -26,3 +26,35 @@ fn collapsing_a_pool_hides_only_its_alias_rows() {
     assert_eq!(shown.len(), 3, "only the collapsed pool's alias row is hidden");
     assert!(shown.iter().all(|row| !matches!(row.as_ref(), InputRow::Alias(_, parent) if parent.id == 7)));
 }
+
+fn login(name: &str, max_connections: u16) -> ConfigInputAliasDto {
+    ConfigInputAliasDto { name: name.into(), max_connections, enabled: true, ..Default::default() }
+}
+
+#[test]
+fn connections_are_summed_over_the_main_login_and_its_aliases() {
+    let mut input = ConfigInputDto {
+        name: "main".into(),
+        enabled: true,
+        max_connections: 2,
+        aliases: Some(vec![login("a1", 3), login("a2", 1)]),
+        ..Default::default()
+    };
+    let used = BTreeMap::from([("main".into(), 1), ("a1".into(), 2), ("other".into(), 9)]);
+    let total = |input: &ConfigInputDto| connections_label(input.account_slots(), &used, 100);
+
+    assert_eq!(total(&input), "3 / 6");
+    assert_eq!(connections_label(input.account_slots().take(1), &used, 100), "1 / 2");
+    assert_eq!(connections_label(input.account_slots(), &BTreeMap::new(), 100), "0 / 6");
+
+    if let Some(aliases) = input.aliases.as_mut() {
+        aliases[0].exp_date = Some(50);
+        aliases[1].enabled = false;
+    }
+    assert_eq!(total(&input), "3 / 2", "expired and disabled logins add no capacity, running streams still count");
+
+    input.max_connections = 0;
+    assert_eq!(total(&input), "3 / ∞");
+    input.enabled = false;
+    assert_eq!(connections_label(input.account_slots(), &BTreeMap::new(), 100), "-");
+}

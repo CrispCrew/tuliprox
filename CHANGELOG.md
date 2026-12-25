@@ -37,6 +37,8 @@
   until needed.
 - The input filter of the metadata queue is a selection instead of a text field.
 - Selected targets on the update page are green in every theme, and the Failover Groups page uses the common button colours.
+- **Connections in use per input.** The input list shows the used and available connections of every login live, and
+  their sum over the main login and all aliases.
 - **Connection limit from the provider.** With `options.sync_max_connections: true` an Xtream input checks its accounts
   once a day and takes over the `max_connections` the provider reports, for the root and every alias. See
   [Connection limit from the provider](docs/src/configuration/source.md#connection-limit-from-the-provider).

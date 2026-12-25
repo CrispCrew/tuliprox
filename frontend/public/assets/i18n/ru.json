@@ -1448,6 +1448,8 @@
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "Принимать небезопасные SSL-сертификаты",
     "ACTIVE": "Активный",
     "ACTIVE_PROVIDER_CONNECTIONS": "Активные соединения провайдера",
+    "CONNECTIONS_IN_USE": "Connections in use",
+    "MAIN_LOGIN": "Main login",
     "ACTIVE_USER": "Активный пользователь",
     "ACTIVE_USERS": "Активные пользователи",
     "ACTIVE_USER_CONNECTIONS": "Активные соединения пользователя",
