@@ -73,7 +73,8 @@ pub struct MediaServerLibrary {
 }
 
 /// Places one movie or series into the playlist group `group` instead of the group of its
-/// library. Episodes follow the assignment of their series.
+/// library. Episodes follow the assignment of their series. An item with assignments to
+/// several groups is listed in each of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaServerGroupAssignment {
     pub server_id: Arc<str>,

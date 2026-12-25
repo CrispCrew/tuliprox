@@ -459,7 +459,8 @@ impl MediaServerCatalogClient for PlexCatalogClient {
             listing.iter().flat_map(|container| container.directories.iter()),
         );
 
-        let mut assigned: HashSet<Arc<str>> = HashSet::new();
+        // An item in several collections is assigned to the group of each of them, once per group.
+        let mut assigned: HashSet<(Arc<str>, Arc<str>)> = HashSet::new();
         let mut assignments = Vec::new();
         for target in targets {
             wait_before_next_catalog_page(policy).await;
@@ -468,8 +469,7 @@ impl MediaServerCatalogClient for PlexCatalogClient {
                 .fetch_all_pages(&connection, &format!("/library/collections/{collection}/children"), policy)
                 .await?;
             for item_id in members.iter().flat_map(|container| collection_member_ids(library.kind, container)) {
-                // The first collection of an item wins: targets are ordered by rule.
-                if assigned.insert(Arc::clone(&item_id)) {
+                if assigned.insert((Arc::clone(&item_id), Arc::clone(&target.group))) {
                     assignments.push(MediaServerGroupAssignment {
                         server_id: Arc::clone(&connection.status.server_id),
                         library_id: Arc::clone(&library.reference.library_id),
@@ -1358,8 +1358,11 @@ mod tests {
         let expected = |rows: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
             rows.iter().map(|(library, item, group)| ((*library).into(), (*item).into(), (*group).into())).collect()
         };
-        // Movie Two is in both collections; the Netflix rule comes first.
-        assert_eq!(summary(&movies), expected(&[("1", "1", "Netflix"), ("1", "2", "Netflix"), ("1", "3", "Crave")]));
+        // Movie Two is in both collections and gets both groups; the Netflix rule comes first.
+        assert_eq!(
+            summary(&movies),
+            expected(&[("1", "1", "Netflix"), ("1", "2", "Netflix"), ("1", "2", "Crave"), ("1", "3", "Crave")])
+        );
         assert_eq!(summary(&shows), expected(&[("2", "7", "Netflix")]));
         assert_eq!(
             *state.requests.lock().await,

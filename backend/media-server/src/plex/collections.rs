@@ -21,8 +21,8 @@ pub(crate) struct PlexCollectionGroupTarget {
 /// The collections of one library that match a rule, each with the group of its first
 /// matching rule.
 ///
-/// The result is ordered by rule and then by listing order. A caller that lets the first
-/// target of an item win therefore gives earlier rules precedence over later ones.
+/// The result is ordered by rule and then by listing order, which is the order the groups of an
+/// item in several collections are listed in.
 pub(crate) fn collection_group_targets<'a>(
     rules: &[MediaServerCollectionGroupDto],
     collections: impl IntoIterator<Item = &'a PlexDirectoryDto>,

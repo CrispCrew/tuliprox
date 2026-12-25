@@ -592,7 +592,7 @@
       "ACCOUNT_TOKEN": "رمز حساب اختياري تستخدمه تكاملات خادم الوسائط التي تتطلب رمز مصادقة على مستوى الحساب.",
       "ALLOW_RELAY": "يسمح لخادم الوسائط باستخدام اتصالات الترحيل عندما لا يكون الوصول المباشر متاحًا.",
       "API_KEY": "مفتاح API أو رمز يُستخدم لمصادقة الطلبات ضد واجهة خادم الوسائط البرمجية.",
-      "COLLECTION_GROUPS": "Plex only. Publishes the members of Plex collections in groups of their own instead of the group of their library. One rule per line: `pattern => group`. The pattern is a regular expression matched against the collection title, and `$1` in the group name inserts its first capture. Without `=> group` the collection title is the group name. For an item in several matching collections the first rule wins.",
+      "COLLECTION_GROUPS": "Plex only. Publishes the members of Plex collections in groups of their own instead of the group of their library. One rule per line: `pattern => group`. The pattern is a regular expression matched against the collection title, and `$1` in the group name inserts its first capture. Without `=> group` the collection title is the group name. An item in several matching collections is listed in the group of each of them.",
       "INCLUDE_MEDIA_SOURCES": "طلب مصادر الوسائط لتحديد تدفقات التشغيل واستخراج البيانات الوصفية (الحاوية، الترميز، معدل البت، المدة).",
       "LIBRARIES": "قائمة مفصولة بفواصل لمكتبات الوسائط المراد استيرادها من هذا الخادم (Jellyfin أو Emby أو Plex). يلزم تحديد مكتبة واحدة على الأقل (مثل الأفلام أو المسلسلات).",
       "PAGE_SIZE": "عدد العناصر المطلوبة في كل صفحة فهرس (يجب أن يكون أكبر من 0).",

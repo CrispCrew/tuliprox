@@ -1827,8 +1827,11 @@ inputs:
 * Collections are read from every selected library. Normal and smart collections both work.
 * In a movie library the movies of a matching collection are moved, in a TV library its shows. The episodes of a show
   follow the show. Collections of seasons or single episodes move nothing.
-* An item in several matching collections goes into the group of the first rule in list order that matches one of
-  them. Within one rule the order of the collections on the server decides.
+* A collection that matches several rules takes the group of the first of them in list order.
+* An item in several matching collections is listed in the group of each of them, for example a movie that is in
+  `Netflix Movies` and in `Prime Video Movies`. The entries play the same file. Every entry beyond the first is a
+  separate playlist item with an id of its own, so clients count it as another title, and a target `deduplicate`
+  rule may merge the entries again.
 * Items in no matching collection stay in the group of their library.
 * The same group name may be used for movies and shows; it then appears once in the VOD and once in the series
   categories.

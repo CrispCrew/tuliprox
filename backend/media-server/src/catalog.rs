@@ -51,7 +51,7 @@ pub struct MediaServerCatalogSnapshot {
     pub seasons: Vec<MediaServerSeason>,
     pub episodes: Vec<MediaServerEpisode>,
     pub unsupported_libraries: Vec<MediaServerLibrary>,
-    /// Items that leave the group of their library. The first assignment of an item wins.
+    /// Items that leave the group of their library, in the order their groups are listed.
     pub group_assignments: Vec<MediaServerGroupAssignment>,
 }
 

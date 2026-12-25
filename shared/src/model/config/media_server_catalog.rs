@@ -173,8 +173,9 @@ pub struct MediaServerInputConfigDto {
     pub libraries: Vec<MediaServerLibrarySelector>,
     #[serde(default, skip_serializing_if = "MediaServerCatalogConfigDto::is_default")]
     pub catalog: MediaServerCatalogConfigDto,
-    /// Plex only: collections whose members get their own playlist group. The first matching
-    /// rule in list order decides the group of an item.
+    /// Plex only: collections whose members get their own playlist group. A collection takes
+    /// the group of its first matching rule; an item in several matching collections is listed
+    /// in the group of each of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collection_groups: Vec<MediaServerCollectionGroupDto>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]

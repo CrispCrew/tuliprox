@@ -19,12 +19,18 @@ const FALLBACK_SERIES_GROUP: &str = "Media Server Series";
 
 type LibraryNames<'a> = HashMap<(&'a str, &'a str), &'a Arc<str>>;
 /// Group per `(server id, library id, item id)` of a movie or series.
-type GroupAssignments<'a> = HashMap<(&'a str, &'a str, &'a str), &'a Arc<str>>;
+/// Groups per `(server id, library id, item id)` of a movie or series, in assignment order and
+/// without repeats.
+type GroupAssignments<'a> = HashMap<(&'a str, &'a str, &'a str), Vec<&'a Arc<str>>>;
 
 /// Maps every library to its own playlist group named after the library, so each media server
 /// library shows up as a separate category/group in every output. Items of libraries missing in
-/// the snapshot fall back to a generic per-cluster group. Movies and series with a group
-/// assignment go into that group instead, and episodes follow their series.
+/// the snapshot fall back to a generic per-cluster group.
+///
+/// Movies and series with group assignments go into those groups instead, and episodes follow
+/// their series. The first assigned group holds the item itself. Every further group holds a
+/// copy with an id of its own, so one title can be listed under several groups. Copied
+/// episodes point at the copy of their series.
 pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSnapshot) -> Vec<PlaylistGroup> {
     let library_names: LibraryNames<'_> = snapshot
         .libraries
@@ -33,19 +39,25 @@ pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSn
         .collect();
     let mut group_assignments: GroupAssignments<'_> = HashMap::new();
     for assignment in &snapshot.group_assignments {
-        // The first assignment of an item wins.
-        group_assignments
+        let assigned = group_assignments
             .entry((assignment.server_id.as_ref(), assignment.library_id.as_ref(), assignment.item_id.as_ref()))
-            .or_insert(&assignment.group);
+            .or_default();
+        if !assigned.contains(&&assignment.group) {
+            assigned.push(&assignment.group);
+        }
     }
     let mut groups: Vec<PlaylistGroup> = Vec::new();
 
     for movie in &snapshot.movies {
-        let group = assigned_group_title(&group_assignments, &movie.server_id, &movie.library_id, Some(&movie.item_id))
-            .unwrap_or_else(|| {
-                library_group_title(&library_names, &movie.server_id, &movie.library_id, FALLBACK_MOVIES_GROUP)
-            });
-        push_group_item(&mut groups, group, XtreamCluster::Video, media_server_movie_to_playlist_item(movie));
+        let item = media_server_movie_to_playlist_item(movie);
+        let assigned = assigned_groups(&group_assignments, &movie.server_id, &movie.library_id, Some(&movie.item_id));
+        let Some((first, further)) = assigned.split_first() else {
+            let group = library_group_title(&library_names, &movie.server_id, &movie.library_id, FALLBACK_MOVIES_GROUP);
+            push_group_item(&mut groups, group, XtreamCluster::Video, item);
+            continue;
+        };
+        let copies = further.iter().map(|group| (Arc::clone(group), group_copy(&item, group))).collect();
+        push_group_item_with_copies(&mut groups, XtreamCluster::Video, item, first, copies);
     }
 
     let seasons_by_series = media_server_seasons_by_series(&snapshot.seasons);
@@ -53,45 +65,108 @@ pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSn
         let season_key =
             media_server_series_season_key(&series.input_name, &series.server_id, &series.library_id, &series.item_id);
         let seasons = seasons_by_series.get(&season_key).map(Vec::as_slice).unwrap_or_default();
-        let group =
-            assigned_group_title(&group_assignments, &series.server_id, &series.library_id, Some(&series.item_id))
-                .unwrap_or_else(|| {
-                    library_group_title(&library_names, &series.server_id, &series.library_id, FALLBACK_SERIES_GROUP)
-                });
-        push_group_item(
-            &mut groups,
-            group,
-            XtreamCluster::Series,
-            media_server_series_to_playlist_item(series, seasons),
-        );
+        let item = media_server_series_to_playlist_item(series, seasons);
+        let assigned =
+            assigned_groups(&group_assignments, &series.server_id, &series.library_id, Some(&series.item_id));
+        let Some((first, further)) = assigned.split_first() else {
+            let group =
+                library_group_title(&library_names, &series.server_id, &series.library_id, FALLBACK_SERIES_GROUP);
+            push_group_item(&mut groups, group, XtreamCluster::Series, item);
+            continue;
+        };
+        let copies = further.iter().map(|group| (Arc::clone(group), group_copy(&item, group))).collect();
+        push_group_item_with_copies(&mut groups, XtreamCluster::Series, item, first, copies);
     }
 
     let parent_codes = series_parent_code_map(&snapshot.series);
     for episode in &snapshot.episodes {
-        let group = assigned_group_title(
-            &group_assignments,
-            &episode.server_id,
-            &episode.library_id,
-            episode.series_id.as_ref(),
-        )
-        .unwrap_or_else(|| {
-            library_group_title(&library_names, &episode.server_id, &episode.library_id, FALLBACK_SERIES_GROUP)
-        });
         let item = media_server_episode_to_playlist_item(episode, episode_parent_code(episode, &parent_codes));
-        push_group_item(&mut groups, group, XtreamCluster::Series, item);
+        let assigned =
+            assigned_groups(&group_assignments, &episode.server_id, &episode.library_id, episode.series_id.as_ref());
+        let Some((first, further)) = assigned.split_first() else {
+            let group =
+                library_group_title(&library_names, &episode.server_id, &episode.library_id, FALLBACK_SERIES_GROUP);
+            push_group_item(&mut groups, group, XtreamCluster::Series, item);
+            continue;
+        };
+        // Only an episode that is linked to its series can follow the copy of that series.
+        let copies = linked_series_id(episode, &parent_codes).map_or_else(Vec::new, |series_id| {
+            further
+                .iter()
+                .map(|group| {
+                    let mut copy = group_copy(&item, group);
+                    copy.header.parent_code = generate_provider_playlist_uuid(
+                        &episode.input_name,
+                        &group_copy_id(&series_id, group),
+                        PlaylistItemType::SeriesInfo,
+                    )
+                    .intern();
+                    (Arc::clone(group), copy)
+                })
+                .collect()
+        });
+        push_group_item_with_copies(&mut groups, XtreamCluster::Series, item, first, copies);
     }
 
     groups
 }
 
-fn assigned_group_title(
-    group_assignments: &GroupAssignments<'_>,
-    server_id: &Arc<str>,
-    library_id: &Arc<str>,
-    item_id: Option<&Arc<str>>,
-) -> Option<Arc<str>> {
-    let item_id = item_id?;
-    group_assignments.get(&(server_id.as_ref(), library_id.as_ref(), item_id.as_ref())).map(|group| Arc::clone(group))
+fn assigned_groups<'a, 'b>(
+    group_assignments: &'b GroupAssignments<'a>,
+    server_id: &'a Arc<str>,
+    library_id: &'a Arc<str>,
+    item_id: Option<&'a Arc<str>>,
+) -> &'b [&'a Arc<str>] {
+    item_id
+        .and_then(|item_id| group_assignments.get(&(server_id.as_ref(), library_id.as_ref(), item_id.as_ref())))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Adds `item` to its first group and then its copies to their groups.
+fn push_group_item_with_copies(
+    groups: &mut Vec<PlaylistGroup>,
+    cluster: XtreamCluster,
+    item: PlaylistItem,
+    first: &Arc<str>,
+    copies: Vec<(Arc<str>, PlaylistItem)>,
+) {
+    push_group_item(groups, Arc::clone(first), cluster, item);
+    for (group, copy) in copies {
+        push_group_item(groups, group, cluster, copy);
+    }
+}
+
+/// The stable id of the copy of the item `id` in the further group `group`.
+fn group_copy_id(id: &str, group: &str) -> String { format!("{id}@group:{group}") }
+
+/// The copy of `item` for the further group `group`: the same entry under an id of its own.
+///
+/// The identity comes from the id like the one of every other media server item, so the copy
+/// gets the same uuid when the stored input is read back.
+fn group_copy(item: &PlaylistItem, group: &str) -> PlaylistItem {
+    let mut copy = item.clone();
+    let id = group_copy_id(&item.header.id, group);
+    copy.header.uuid = generate_provider_playlist_uuid(&item.header.input_name, &id, item.header.item_type);
+    let id = id.intern();
+    copy.header.input_stream_id = Arc::clone(&id);
+    copy.header.id = id;
+    copy
+}
+
+/// The stable id of the series an episode is linked to, when that series is part of the catalog.
+fn linked_series_id(
+    episode: &MediaServerEpisode,
+    parent_codes: &HashMap<MediaServerSeriesKey<'_>, Arc<str>>,
+) -> Option<String> {
+    let series_id = episode.series_id.as_ref()?;
+    parent_codes
+        .contains_key(&media_server_series_parent_key(
+            &episode.input_name,
+            &episode.server_id,
+            &episode.library_id,
+            series_id,
+        ))
+        .then(|| stable_media_server_item_id(&episode.server_id, &episode.library_id, series_id, "series"))
 }
 
 fn library_group_title(
@@ -687,6 +762,7 @@ mod tests {
     use super::*;
     use crate::{MediaServerCatalogSnapshot, MediaServerImageRef, MediaServerProviderIdHint};
     use serde_json::Value;
+    use shared::model::PlaylistEntry;
 
     fn movie() -> MediaServerMovie {
         MediaServerMovie {
@@ -893,8 +969,8 @@ mod tests {
             episodes: vec![episode(), other_episode],
             group_assignments: vec![
                 group_assignment("movies", "assigned", "Netflix"),
-                // The first assignment of an item wins.
-                group_assignment("movies", "assigned", "Crave"),
+                // A repeated assignment adds nothing.
+                group_assignment("movies", "assigned", "Netflix"),
                 group_assignment("shows", "series", "Netflix"),
                 // Same item id in another library is another item.
                 group_assignment("movies", "other-series", "Crave"),
@@ -902,15 +978,8 @@ mod tests {
             ..MediaServerCatalogSnapshot::default()
         });
 
-        let summary: Vec<(&str, XtreamCluster, Vec<&str>)> = groups
-            .iter()
-            .map(|group| {
-                let items = group.channels.iter().map(|channel| channel.header.title.as_ref()).collect();
-                (group.title.as_ref(), group.xtream_cluster, items)
-            })
-            .collect();
         assert_eq!(
-            summary,
+            group_summary(&groups),
             [
                 ("Netflix", XtreamCluster::Video, vec!["Assigned Movie"]),
                 ("Movies", XtreamCluster::Video, vec!["Plain Movie"]),
@@ -921,6 +990,95 @@ mod tests {
         for group in &groups {
             assert!(group.channels.iter().all(|channel| channel.header.group == group.title));
         }
+    }
+
+    #[test]
+    fn items_with_several_group_assignments_are_listed_in_each_group() {
+        let mut shared_movie = movie();
+        shared_movie.server_id = "server".into();
+        shared_movie.item_id = "shared".into();
+        shared_movie.title = "Shared Movie".into();
+        let mut orphan_episode = episode();
+        orphan_episode.item_id = "orphan-episode".into();
+        orphan_episode.series_id = Some("missing-series".into());
+        orphan_episode.title = "Orphan Episode".into();
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            libraries: vec![
+                library("movies", "Movies", shared::model::MediaServerLibraryKind::Movies),
+                library("shows", "Shows", shared::model::MediaServerLibraryKind::TvShows),
+            ],
+            movies: vec![shared_movie],
+            series: vec![series()],
+            episodes: vec![episode(), orphan_episode],
+            group_assignments: vec![
+                group_assignment("movies", "shared", "Netflix"),
+                group_assignment("movies", "shared", "Apple TV"),
+                group_assignment("shows", "series", "Netflix"),
+                group_assignment("shows", "series", "Apple TV"),
+                group_assignment("shows", "missing-series", "Netflix"),
+                group_assignment("shows", "missing-series", "Apple TV"),
+            ],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        // An episode whose series is not in the catalog stays in its first group only.
+        assert_eq!(
+            group_summary(&groups),
+            [
+                ("Netflix", XtreamCluster::Video, vec!["Shared Movie"]),
+                ("Apple TV", XtreamCluster::Video, vec!["Shared Movie"]),
+                ("Netflix", XtreamCluster::Series, vec!["Show", "Episode", "Orphan Episode"]),
+                ("Apple TV", XtreamCluster::Series, vec!["Show", "Episode"]),
+            ]
+        );
+
+        let (original, copy) = (&groups[0].channels[0].header, &groups[1].channels[0].header);
+        assert_ne!(original.uuid, copy.uuid, "the copy needs an identity of its own");
+        assert_eq!(copy.id.as_ref(), format!("{}@group:Apple TV", original.id));
+        assert_eq!(copy.input_stream_id, copy.id);
+        assert_eq!(original.url, copy.url, "both entries play the same file");
+        assert_eq!(copy.group.as_ref(), "Apple TV");
+        // A stored input is read back with the identity derived from the id.
+        for item in groups.iter().flat_map(|group| &group.channels) {
+            assert_eq!(item.get_uuid(), item.header.uuid, "{}", item.header.id);
+        }
+
+        let (show, show_episode) = (&groups[2].channels[0].header, &groups[2].channels[1].header);
+        let (show_copy, episode_copy) = (&groups[3].channels[0].header, &groups[3].channels[1].header);
+        assert_eq!(show_episode.parent_code, show.uuid.intern());
+        assert_ne!(show.uuid, show_copy.uuid);
+        assert_ne!(show_episode.uuid, episode_copy.uuid);
+        assert_eq!(episode_copy.parent_code, show_copy.uuid.intern(), "copied episodes follow the copied series");
+        assert_eq!(show_episode.url, episode_copy.url);
+
+        // The copies get the same identity on every import.
+        let again = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            libraries: vec![library("movies", "Movies", shared::model::MediaServerLibraryKind::Movies)],
+            movies: vec![{
+                let mut shared_movie = movie();
+                shared_movie.server_id = "server".into();
+                shared_movie.item_id = "shared".into();
+                shared_movie
+            }],
+            group_assignments: vec![
+                group_assignment("movies", "shared", "Netflix"),
+                group_assignment("movies", "shared", "Apple TV"),
+            ],
+            ..MediaServerCatalogSnapshot::default()
+        });
+        assert_eq!(again[0].channels[0].header.uuid, original.uuid);
+        assert_eq!(again[1].channels[0].header.uuid, copy.uuid);
+    }
+
+    fn group_summary(groups: &[PlaylistGroup]) -> Vec<(&str, XtreamCluster, Vec<&str>)> {
+        groups
+            .iter()
+            .map(|group| {
+                let items = group.channels.iter().map(|channel| channel.header.title.as_ref()).collect();
+                (group.title.as_ref(), group.xtream_cluster, items)
+            })
+            .collect()
     }
 
     #[test]
