@@ -48,6 +48,8 @@ jobs:
         with:
           shared-key: dev-image-fast
           cache-targets: "true"
+          # Keep the compiled dependencies even when a later step fails.
+          cache-on-failure: "true"
 
       - name: Build backend binary
         env:
@@ -56,6 +58,17 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build -p tuliprox --release --locked --target "$RUST_TARGET"
+
+      - name: Upload backend binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tuliprox-${{ env.RUST_TARGET }}
+          path: target/${{ env.RUST_TARGET }}/release/tuliprox
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
 
       - name: Build and push overlay image
         env:
@@ -74,10 +87,14 @@ jobs:
           COPY --chmod=755 tuliprox /app/tuliprox
           EOF
           echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${REPO_OWNER}" --password-stdin
-          docker build \
+          # Pushed straight from BuildKit as a plain single-platform image, like the full build does.
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
             --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "${image}" "${context}"
-          docker push "${image}"
+            -t "${image}" \
+            --push \
+            "${context}"
           echo "Published ${image} from ${GITHUB_SHA} on top of ${BASE_IMAGE}" >> "$GITHUB_STEP_SUMMARY"
