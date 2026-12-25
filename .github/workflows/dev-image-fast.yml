@@ -1,14 +1,16 @@
-name: Fast dev image (amd64, backend only)
+name: Fast dev image (amd64)
 
-# Personal test builds for this fork. Compiles only the backend binary for amd64 with LTO off and
-# puts it on top of an official image, which supplies the web UI, plugins and resources unchanged.
+# Personal test builds for this fork. Compiles the backend binary and the web UI for amd64 with LTO
+# off and puts them on top of an official image, which supplies the plugins, resources and bundled
+# docs unchanged. The web UI is built here too because it shares the config model with the backend
+# and rejects config keys it does not know.
 # The full "Docker Build and Push" workflow stays the way to make a complete release image.
 
 on:
   workflow_dispatch:
     inputs:
       base_image:
-        description: Official image that supplies the web UI, plugins and resources
+        description: Official image that supplies the plugins, resources and bundled docs
         default: ghcr.io/euzu/tuliprox-alpine:dev
         required: true
       tag:
@@ -41,7 +43,12 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl,wasm32-unknown-unknown
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: trunk
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -58,6 +65,13 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build -p tuliprox --release --locked --target "$RUST_TARGET"
+
+      - name: Build web UI
+        working-directory: frontend
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: env -u NO_COLOR trunk build --release
 
       - name: Upload backend binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -81,10 +95,14 @@ jobs:
           image="ghcr.io/${REPO_OWNER,,}/tuliprox:${IMAGE_TAG}"
           context="$(mktemp -d)"
           cp "target/${RUST_TARGET}/release/tuliprox" "${context}/tuliprox"
+          cp -R frontend/dist "${context}/web"
+          # The web UI is copied over the one of the base image: index.html points at the new
+          # files, and the docs under web/static/docs stay as they are.
           cat > "${context}/Dockerfile" <<'EOF'
           ARG BASE_IMAGE
           FROM ${BASE_IMAGE}
           COPY --chmod=755 tuliprox /app/tuliprox
+          COPY web/ /app/web/
           EOF
           echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${REPO_OWNER}" --password-stdin
           # Pushed straight from BuildKit as a plain single-platform image, like the full build does.
