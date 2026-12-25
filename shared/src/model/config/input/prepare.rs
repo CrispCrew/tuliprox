@@ -377,6 +377,12 @@ impl ConfigInputDto {
                     self.name
                 )));
             }
+            if options.sync_max_connections && !self.input_type.is_xtream() {
+                return Err(TuliproxError::ConfigInput(format!(
+                    "`sync_max_connections` is supported only for Xtream inputs (input: {})",
+                    self.name
+                )));
+            }
         }
         if let Some(media_server) = self.media_server.as_mut() {
             media_server.normalize();

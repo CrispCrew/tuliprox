@@ -417,6 +417,10 @@ pub struct ConfigInputOptionsDto {
     pub xtream_live_stream_without_extension: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disable_hls_streaming: bool,
+    /// Xtream only: takes `max_connections` of the root and every alias from the account info of
+    /// the provider.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_max_connections: bool,
     #[serde(default, skip_serializing_if = "FlussonicHlsCatchup::is_native")]
     pub flussonic_hls_catchup: FlussonicHlsCatchup,
     #[serde(
@@ -492,6 +496,7 @@ impl Default for ConfigInputOptionsDto {
             xtream_live_stream_use_prefix: default_xtream_live_stream_use_prefix(),
             xtream_live_stream_without_extension: false,
             disable_hls_streaming: false,
+            sync_max_connections: false,
             flussonic_hls_catchup: FlussonicHlsCatchup::Native,
             flussonic_hls_catchup_max_duration_secs: default_flussonic_hls_catchup_max_duration_secs(),
             user_agent_stream_index: false,
@@ -529,6 +534,7 @@ impl ConfigInputOptionsDto {
             && self.xtream_live_stream_use_prefix
             && !self.xtream_live_stream_without_extension
             && !self.disable_hls_streaming
+            && !self.sync_max_connections
             && FlussonicHlsCatchup::is_native(&self.flussonic_hls_catchup)
             && is_default_flussonic_hls_catchup_max_duration_secs(&self.flussonic_hls_catchup_max_duration_secs)
             && !self.user_agent_stream_index
@@ -560,6 +566,7 @@ impl ConfigInputOptionsDto {
         self.xtream_live_stream_use_prefix = default_as_true();
         self.xtream_live_stream_without_extension = false;
         self.disable_hls_streaming = false;
+        self.sync_max_connections = false;
         self.flussonic_hls_catchup = FlussonicHlsCatchup::Native;
         self.flussonic_hls_catchup_max_duration_secs = default_flussonic_hls_catchup_max_duration_secs();
         self.user_agent_stream_index = false;

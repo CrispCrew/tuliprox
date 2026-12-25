@@ -37,6 +37,9 @@
   until needed.
 - The input filter of the metadata queue is a selection instead of a text field.
 - Selected targets on the update page are green in every theme, and the Failover Groups page uses the common button colours.
+- **Connection limit from the provider.** With `options.sync_max_connections: true` an Xtream input checks its accounts
+  once a day and takes over the `max_connections` the provider reports, for the root and every alias. See
+  [Connection limit from the provider](docs/src/configuration/source.md#connection-limit-from-the-provider).
 - **Plex collections as groups.** A Plex input can publish the members of collections in groups of their own instead of
   the group of their library. `media_server.collection_groups` lists the collections by a regular expression on their
   title and names the group, for example one group per streaming service from the collections Kometa maintains. Smart

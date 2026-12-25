@@ -60,7 +60,8 @@ create_bitset!(
     ProbeSeries,
     ProbeVod,
     ProbeLive,
-    StalkerBulkEpg
+    StalkerBulkEpg,
+    SyncMaxConnections
 );
 
 #[derive(Debug, Clone)]
@@ -211,6 +212,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             (probe_vod, ProbeVod),
             (probe_live, ProbeLive),
             (stalker_bulk_epg, StalkerBulkEpg),
+            (sync_max_connections, SyncMaxConnections),
         );
 
         Self {
@@ -2291,6 +2293,15 @@ mod tests {
 
         assert_eq!(input.input_type, InputType::Xtream);
         assert_update_quality_is_preserved(&input);
+    }
+
+    #[test]
+    fn input_options_conversion_sets_sync_max_connections_flag() {
+        let dto = ConfigInputOptionsDto { sync_max_connections: true, ..ConfigInputOptionsDto::default() };
+        assert!(!dto.is_empty());
+
+        assert!(ConfigInputOptions::from(&dto).has_flag(ConfigInputFlags::SyncMaxConnections));
+        assert!(!ConfigInputOptions::defaults().has_flag(ConfigInputFlags::SyncMaxConnections));
     }
 
     #[test]

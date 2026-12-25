@@ -36,6 +36,30 @@ fn disable_hls_streaming_rejects_non_xtream_input() -> Result<(), String> {
 }
 
 #[test]
+fn sync_max_connections_is_off_by_default_and_xtream_only() -> Result<(), Box<dyn std::error::Error>> {
+    let options: ConfigInputOptionsDto = serde_json::from_str("{}")?;
+    assert!(!options.sync_max_connections);
+    assert!(!serde_json::to_string(&options)?.contains("sync_max_connections"));
+
+    let mut input = ConfigInputDto {
+        name: "list".intern(),
+        input_type: InputType::M3u,
+        url: "http://provider.example/list.m3u".to_string(),
+        options: Some(ConfigInputOptionsDto { sync_max_connections: true, ..ConfigInputOptionsDto::default() }),
+        ..ConfigInputDto::default()
+    };
+    let error = prepare_dto(&mut input).map(|_| ()).expect_err("non-Xtream input").to_string();
+    assert!(error.contains("sync_max_connections"), "Error: {error}");
+
+    input.input_type = InputType::Xtream;
+    input.url = "http://provider.example".to_string();
+    input.username = Some("user".to_string());
+    input.password = Some("pass".to_string());
+    prepare_dto(&mut input)?;
+    Ok(())
+}
+
+#[test]
 fn disable_hls_streaming_allows_extensionless_live_streams() -> Result<(), String> {
     let mut input = ConfigInputDto {
         name: "xtream".intern(),

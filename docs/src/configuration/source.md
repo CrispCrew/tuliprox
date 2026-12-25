@@ -335,6 +335,7 @@ specific provider.
 | `xtream_live_stream_without_extension`       | Bool     | `false`         | Strips `.ts` from generated stream URLs.                                                                                                                                                                                                                                                                                       |
 | `xtream_live_stream_use_prefix`              | Bool     | `true`          | Injects the `/live/` prefix into URLs.                                                                                                                                                                                                                                                                                         |
 | `disable_hls_streaming`                      | Bool     | `false`         | Rewrites live `.m3u8` requests to `.ts` and bypasses Tuliprox HLS handling.                                                                                                                                                                                                                                                    |
+| `sync_max_connections`                       | Bool     | `false`         | Xtream only: takes `max_connections` of the input and its aliases from the provider. See [Connection limit from the provider](#connection-limit-from-the-provider).                                                                                                                                                            |
 | `flussonic_hls_catchup`                      | String   | `native`        | M3U Flussonic HLS catch-up mode: `native` or `bounded_archive`. See below.                                                                                                                                                                                                                                                     |
 | `flussonic_hls_catchup_max_duration_secs`    | Int      | `14400`         | Maximum origin window in seconds for generated `bounded_archive` sources (1-604800). Longer player ranges are capped; explicit sources and native streams are unaffected.                                                                                                                                                      |
 | `user_agent_stream_index`                    | Bool     | `false`         | Appends a process-local stream index to upstream `User-Agent` requests (e.g. `VLC/3.0 42`), keeping it stable for the session.                                                                                                                                                                                                 |
@@ -1364,6 +1365,30 @@ reload for Tuliprox's own file write.
 Throttle and pending-batch state is stored in `{storage_dir}/xtream_expiry_state.json`, so restarts do not reset request
 limits or discard already fetched expiration dates. The intervals above are currently fixed and have no configuration
 keys.
+
+#### Connection limit from the provider
+
+`max_connections` is a value you set yourself. With `options.sync_max_connections: true` on an Xtream input, Tuliprox
+takes it from the provider instead, for the root and for every alias on its own:
+
+```yaml
+inputs:
+  - name: my_provider
+    type: xtream
+    url: http://provider.example
+    username: user
+    password: secret
+    options:
+      sync_max_connections: true
+```
+
+* The task above reads the limit from the same account info. With this option it queries every enabled account of the
+  input once every 24 hours, however far away the expiration is. The panel spacing and the cooldown stay the same.
+* A changed limit is used right away, logged, and written to `source.yml` or the alias CSV file. With
+  `auto_write_config_files: false` only the running configuration changes, until the next restart or reload.
+* A limit you enter by hand is replaced by the next check.
+* A missing or invalid limit and `0` are ignored, and so is the limit of an expired or blocked account.
+* A lower limit only holds back new streams. Running streams are not stopped.
 
 ---
 

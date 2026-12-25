@@ -53,6 +53,14 @@ pub(crate) enum SourcesYmlPatch {
         input_name: Arc<str>,
         account_name: Arc<str>,
     },
+    /// Stores the connection limit the provider reported. Nothing changes when the account is gone
+    /// or has other credentials by now.
+    SetFetchedMaxConnections {
+        input_name: Arc<str>,
+        account_name: Arc<str>,
+        identity: shared::model::ProviderAccountIdentity,
+        max_connections: u16,
+    },
     SetFetchedExpiry {
         input_name: Arc<str>,
         account_name: Arc<str>,
@@ -370,28 +378,7 @@ fn apply_account_source_patch(
     let mut changed = false;
     match patch {
         SourcesYmlPatch::SetObservedAccount { input_name, observation } => {
-            let Some(input) = doc.inputs.iter().find(|input| input.name == *input_name) else {
-                return Ok(false);
-            };
-            let account = if input.name == observation.name {
-                Some((&input.url, input.username.as_deref(), input.password.as_deref()))
-            } else {
-                input
-                    .aliases
-                    .iter()
-                    .flatten()
-                    .find(|alias| alias.name == observation.name)
-                    .map(|alias| (&alias.url, alias.username.as_deref(), alias.password.as_deref()))
-            };
-            let Some((url, username, password)) = account else {
-                return Ok(false);
-            };
-            let url = crate::utils::resolve_env_var(url);
-            let username = username.map(crate::utils::resolve_env_var);
-            let password = password.map(crate::utils::resolve_env_var);
-            if shared::model::ProviderAccountIdentity::new(url.trim(), username.as_deref(), password.as_deref())
-                != observation.identity
-            {
+            if document_account_identity(doc, input_name, &observation.name) != Some(observation.identity) {
                 return Ok(false);
             }
             // Only confirmed terminal states are persisted; transient ones stay runtime exclusions.
@@ -436,6 +423,27 @@ fn apply_account_source_patch(
             changed |= std::mem::replace(&mut alias.enabled, false);
             if was_enabled {
                 alias.account_disabled_reason = None;
+            }
+        }
+        SourcesYmlPatch::SetFetchedMaxConnections { input_name, account_name, identity, max_connections } => {
+            if document_account_identity(doc, input_name, account_name) != Some(*identity) {
+                return Ok(false);
+            }
+            let Some(input) = doc.inputs.iter_mut().find(|input| input.name == *input_name) else {
+                return Ok(false);
+            };
+            let limit = if input.name == *account_name {
+                Some(&mut input.max_connections)
+            } else {
+                input
+                    .aliases
+                    .iter_mut()
+                    .flatten()
+                    .find(|alias| alias.name == *account_name)
+                    .map(|alias| &mut alias.max_connections)
+            };
+            if let Some(limit) = limit {
+                changed |= std::mem::replace(limit, *max_connections) != *max_connections;
             }
         }
         SourcesYmlPatch::SetFetchedExpiry { input_name, account_name, exp_date, disable } => {
@@ -2118,6 +2126,29 @@ fn apply_patch_planning_step(
 }
 
 /// Builds the account fields needed for patches without rebuilding prepared inputs.
+/// Identity of an account in `doc` with its environment references resolved.
+fn document_account_identity(
+    doc: &SourcesConfigDto,
+    input_name: &Arc<str>,
+    account_name: &Arc<str>,
+) -> Option<shared::model::ProviderAccountIdentity> {
+    let input = doc.inputs.iter().find(|input| input.name == *input_name)?;
+    let (url, username, password) = if input.name == *account_name {
+        (&input.url, input.username.as_deref(), input.password.as_deref())
+    } else {
+        input
+            .aliases
+            .iter()
+            .flatten()
+            .find(|alias| alias.name == *account_name)
+            .map(|alias| (&alias.url, alias.username.as_deref(), alias.password.as_deref()))?
+    };
+    let url = crate::utils::resolve_env_var(url);
+    let username = username.map(crate::utils::resolve_env_var);
+    let password = password.map(crate::utils::resolve_env_var);
+    Some(shared::model::ProviderAccountIdentity::new(url.trim(), username.as_deref(), password.as_deref()))
+}
+
 pub(crate) fn runtime_patch_document(sources: &crate::model::SourcesConfig) -> SourcesConfigDto {
     SourcesConfigDto {
         inputs: sources

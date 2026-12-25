@@ -25,6 +25,9 @@ struct Account {
     username: String,
     password: String,
     exp_date: Option<i64>,
+    max_connections: u16,
+    /// `options.sync_max_connections` of the input.
+    sync_max_connections: bool,
     panel: Arc<str>,
     /// Route of the account, taken from one snapshot when the account was collected. `None` when
     /// the input or account is no longer part of that snapshot.
@@ -54,6 +57,15 @@ struct ExpiryState {
     panel_last_attempt: HashMap<String, i64>,
     cooldown_until: HashMap<String, i64>,
     pending_expiry: HashMap<String, i64>,
+    /// Reported connection limits that are not stored yet.
+    pending_connections: HashMap<String, u16>,
+}
+
+/// What one account query returned; `None` for a value the panel did not report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchedAccount {
+    exp_date: Option<i64>,
+    max_connections: Option<u16>,
 }
 
 pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationToken) {
@@ -67,6 +79,7 @@ pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationT
         } else {
             tokio::time::Instant::now()
         };
+        let mut next_limit_persist = tokio::time::Instant::now();
         let mut state_dirty = false;
         loop {
             let now = Utc::now().timestamp();
@@ -85,6 +98,7 @@ pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationT
             .await;
             super::provider_account_state::persist_provider_account_observations(&app_state).await;
             state_dirty |= persist_pending_updates(&app_state, &accounts, &mut state, &mut next_persist, now).await;
+            state_dirty |= persist_pending_limits(&app_state, &accounts, &mut state, &mut next_limit_persist).await;
             if state_dirty {
                 match save_state(&app_state, &state).await {
                     Ok(()) => state_dirty = false,
@@ -116,7 +130,8 @@ async fn fetch_due_accounts(
         let last_refresh = state.last_refresh.get(&key).copied();
         let last_attempt = state.last_attempt.get(&key).copied();
         let probe_requested = app_state.active_provider.is_account_probe_requested(&account.name);
-        if !is_expiry_refresh_due(account.exp_date, last_refresh, last_attempt, now) {
+        let limit_due = account.sync_max_connections && is_probe_due(last_refresh, last_attempt, now);
+        if !limit_due && !is_expiry_refresh_due(account.exp_date, last_refresh, last_attempt, now) {
             if !probe_requested {
                 continue;
             }
@@ -155,17 +170,22 @@ async fn fetch_due_accounts(
         *state_dirty = false;
         let previous_panel_next = panel_next.insert(panel.clone(), tokio::time::Instant::now() + PANEL_INTERVAL);
         app_state.active_provider.clear_account_probe(&account.name);
-        let (urgent, result_changed) = match fetch_expiry_date(app_state, account, &url, route).await {
-            Ok(exp_date) => {
-                let pending_was_empty = state.pending_expiry.is_empty();
-                state.pending_expiry.insert(key, exp_date);
-                let expired = is_expired_at(exp_date, Utc::now().timestamp());
-                if expired {
-                    *next_persist = tokio::time::Instant::now();
-                } else if pending_was_empty {
-                    *next_persist = tokio::time::Instant::now() + PERSIST_INTERVAL;
+        let (urgent, result_changed) = match fetch_account(app_state, account, &url, route).await {
+            Ok(fetched) => {
+                let limit_changed = note_connection_limit(state, account, &key, fetched.max_connections);
+                if let Some(exp_date) = fetched.exp_date {
+                    let pending_was_empty = state.pending_expiry.is_empty();
+                    state.pending_expiry.insert(key, exp_date);
+                    let expired = is_expired_at(exp_date, Utc::now().timestamp());
+                    if expired {
+                        *next_persist = tokio::time::Instant::now();
+                    } else if pending_was_empty {
+                        *next_persist = tokio::time::Instant::now() + PERSIST_INTERVAL;
+                    }
+                    (expired, true)
+                } else {
+                    (false, limit_changed)
                 }
-                (expired, true)
             }
             Err(FetchError::Panel) => {
                 state.cooldown_until.insert(panel, Utc::now().timestamp() + FAILURE_COOLDOWN_SECS);
@@ -236,6 +256,54 @@ async fn persist_pending_updates(
     dirty || error.is_none()
 }
 
+/// Queues the reported limit of an account that asks for the sync; returns whether the state changed.
+fn note_connection_limit(state: &mut ExpiryState, account: &Account, key: &str, reported: Option<u16>) -> bool {
+    if !account.sync_max_connections {
+        return false;
+    }
+    match reported {
+        Some(limit) if limit != account.max_connections => {
+            state.pending_connections.insert(key.to_string(), limit) != Some(limit)
+        }
+        // The configured limit is right again, an older pending value must not replace it.
+        Some(_) => state.pending_connections.remove(key).is_some(),
+        None => false,
+    }
+}
+
+/// Applies and stores the queued limits; a limit that could not be stored is retried later.
+async fn persist_pending_limits(
+    app_state: &Arc<AppState>,
+    accounts: &[Account],
+    state: &mut ExpiryState,
+    next_persist: &mut tokio::time::Instant,
+) -> bool {
+    if state.pending_connections.is_empty() || tokio::time::Instant::now() < *next_persist {
+        return false;
+    }
+    let mut changed = false;
+    for account in accounts {
+        let key = account_key(account);
+        let Some(max_connections) = state.pending_connections.get(&key).copied() else { continue };
+        let reported = super::provider_account_state::ReportedConnectionLimit {
+            name: Arc::clone(&account.name),
+            identity: account.identity(),
+            max_connections,
+        };
+        match super::provider_account_state::persist_connection_limit(app_state, &reported).await {
+            Ok(()) => {
+                state.pending_connections.remove(&key);
+                changed = true;
+            }
+            Err(err) => {
+                warn!("Failed to persist max_connections of {}: {err}", account.name);
+                *next_persist = tokio::time::Instant::now() + PERSIST_INTERVAL;
+            }
+        }
+    }
+    changed
+}
+
 fn is_expiry_refresh_due(
     exp_date: Option<i64>,
     last_refresh: Option<i64>,
@@ -261,6 +329,7 @@ fn prune_state(state: &mut ExpiryState, accounts: &[Account], now: i64) -> bool 
     let previous_len = state.last_refresh.len()
         + state.last_attempt.len()
         + state.pending_expiry.len()
+        + state.pending_connections.len()
         + state.panel_last_attempt.len()
         + state.cooldown_until.len();
     let active_keys = accounts.iter().map(account_key).collect::<HashSet<_>>();
@@ -268,12 +337,14 @@ fn prune_state(state: &mut ExpiryState, accounts: &[Account], now: i64) -> bool 
     state.last_refresh.retain(|key, _| active_keys.contains(key));
     state.last_attempt.retain(|key, _| active_keys.contains(key));
     state.pending_expiry.retain(|key, _| active_keys.contains(key));
+    state.pending_connections.retain(|key, _| active_keys.contains(key));
     state.panel_last_attempt.retain(|panel, _| active_panels.contains(panel));
     state.cooldown_until.retain(|panel, until| active_panels.contains(panel) && *until > now);
     previous_len
         != state.last_refresh.len()
             + state.last_attempt.len()
             + state.pending_expiry.len()
+            + state.pending_connections.len()
             + state.panel_last_attempt.len()
             + state.cooldown_until.len()
 }
@@ -313,6 +384,8 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                         username: username.to_string(),
                         password: password.to_string(),
                         exp_date: slot.exp_date,
+                        max_connections: slot.max_connections,
+                        sync_max_connections: input.has_flag(crate::model::ConfigInputFlags::SyncMaxConnections),
                         panel: Arc::clone(&panel),
                         proxy_route: Some(route),
                     })
@@ -383,12 +456,12 @@ fn classify_send_error(route: &crate::model::ProxyRoute, err: &reqwest::Error) -
     }
 }
 
-async fn fetch_expiry_date(
+async fn fetch_account(
     app_state: &AppState,
     account: &Account,
     url: &str,
     route: &crate::model::ProxyRoute,
-) -> Result<i64, FetchError> {
+) -> Result<FetchedAccount, FetchError> {
     let response = route
         .clients
         .default
@@ -411,15 +484,29 @@ async fn fetch_expiry_date(
     let status =
         value.pointer("/user_info/status").and_then(serde_json::Value::as_str).and_then(|status| status.parse().ok());
     let exp_date = parse_expiry_date(&value).ok();
+    let observation = crate::model::ProviderAccountObservation {
+        name: Arc::clone(&account.name),
+        identity: account.identity(),
+        status,
+        exp_date,
+    };
+    // Panels report arbitrary limits for blocked accounts; the last good one stays for a renewal.
+    let max_connections = if observation.is_blocked() { None } else { parse_max_connections(&value) };
     if status.is_some() || exp_date.is_some() {
-        let _ = app_state.active_provider.observe_account(crate::model::ProviderAccountObservation {
-            name: Arc::clone(&account.name),
-            identity: account.identity(),
-            status,
-            exp_date,
-        });
+        let _ = app_state.active_provider.observe_account(observation);
     }
-    exp_date.ok_or(FetchError::Account)
+    if exp_date.is_none() && max_connections.is_none() {
+        return Err(FetchError::Account);
+    }
+    Ok(FetchedAccount { exp_date, max_connections })
+}
+
+/// The connection limit in the account info, a number or a numeric string. `0` means unlimited in
+/// Tuliprox but nothing reliable on a panel, so it counts as not reported.
+fn parse_max_connections(value: &serde_json::Value) -> Option<u16> {
+    let limit = value.pointer("/user_info/max_connections")?;
+    let limit = limit.as_u64().or_else(|| limit.as_str().and_then(|limit| limit.trim().parse().ok()))?;
+    u16::try_from(limit).ok().filter(|limit| *limit > 0)
 }
 
 fn parse_expiry_date(value: &serde_json::Value) -> Result<i64, FetchError> {
@@ -556,6 +643,8 @@ mod tests {
             username: "user".to_string(),
             password: password.to_string(),
             exp_date: None,
+            max_connections: 1,
+            sync_max_connections: false,
             panel: Arc::from("http://panel.example"),
             proxy_route: None,
         }
@@ -696,6 +785,134 @@ mod tests {
         assert_eq!(state.panel_last_attempt.len(), 1);
         assert_eq!(state.cooldown_until.len(), 1);
         assert!(!super::prune_state(&mut state, std::slice::from_ref(&active), 100));
+    }
+
+    #[test]
+    fn max_connections_accepts_numbers_and_strings_only() {
+        let parse = |limit: serde_json::Value| {
+            super::parse_max_connections(&serde_json::json!({ "user_info": { "max_connections": limit } }))
+        };
+        assert_eq!(parse(serde_json::json!(3)), Some(3));
+        assert_eq!(parse(serde_json::json!(" 5 ")), Some(5));
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!("0"),
+            serde_json::json!(-1),
+            serde_json::json!(70_000),
+            serde_json::json!(""),
+            serde_json::json!("unlimited"),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(parse(invalid.clone()), None, "{invalid}");
+        }
+        assert_eq!(super::parse_max_connections(&serde_json::json!({ "user_info": {} })), None);
+    }
+
+    /// Answers every request with `body` and counts them.
+    async fn fake_panel(body: &'static str) -> std::io::Result<(String, Arc<std::sync::atomic::AtomicUsize>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Ok((url, requests))
+    }
+
+    /// An account with a far expiry, which the expiry refresh alone would never query.
+    fn far_account(url: &str, sync: bool) -> Result<Account, Box<dyn std::error::Error>> {
+        Ok(Account {
+            url: url.to_string(),
+            exp_date: Some(4_102_444_800),
+            sync_max_connections: sync,
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: crate::model::ProxySelection::Direct,
+                clients: Arc::new(crate::model::ProxyClientSet::direct()?),
+                fingerprint: Arc::from("direct"),
+                config: None,
+            }),
+            ..account("pass")
+        })
+    }
+
+    #[tokio::test]
+    async fn limit_sync_queries_a_far_expiry_once_a_day() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let (url, requests) =
+            fake_panel(r#"{"user_info":{"exp_date":null,"status":"Active","max_connections":"4"}}"#).await?;
+        let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+
+        let mut state = ExpiryState::default();
+        fetch_due(&app, &[far_account(&url, false)?], &mut state).await;
+        assert_eq!(count(), 0, "without the option nothing changes");
+
+        let synced = far_account(&url, true)?;
+        fetch_due(&app, std::slice::from_ref(&synced), &mut state).await;
+        assert_eq!(count(), 1);
+        assert_eq!(state.pending_connections.get(&account_key(&synced)), Some(&4), "read without an expiry too");
+
+        let now = chrono::Utc::now().timestamp();
+        let attempt = state.last_attempt.get(&account_key(&synced)).copied();
+        assert!(!super::is_probe_due(None, attempt, now + 3600));
+        assert!(super::is_probe_due(None, attempt, now + super::REFRESH_INTERVAL_SECS + 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_blocked_account_keeps_its_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let (url, _) =
+            fake_panel(r#"{"user_info":{"exp_date":"4102444800","status":"Banned","max_connections":"9"}}"#).await?;
+        let mut state = ExpiryState::default();
+        fetch_due(&app, &[far_account(&url, true)?], &mut state).await;
+        assert!(state.pending_connections.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unchanged_limit_clears_an_older_pending_one() {
+        let synced = Account { sync_max_connections: true, max_connections: 2, ..account("pass") };
+        let key = account_key(&synced);
+        let mut state = ExpiryState::default();
+        assert!(super::note_connection_limit(&mut state, &synced, &key, Some(3)));
+        assert!(!super::note_connection_limit(&mut state, &synced, &key, None));
+        assert_eq!(state.pending_connections.get(&key), Some(&3));
+        assert!(super::note_connection_limit(&mut state, &synced, &key, Some(2)));
+        assert!(state.pending_connections.is_empty());
+        assert!(!super::note_connection_limit(&mut state, &account("pass"), &key, Some(8)), "option is off");
+    }
+
+    #[tokio::test]
+    async fn a_pending_limit_reaches_the_configuration() -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::provider_account_state::tests::{enable_limit_sync, fixture};
+        let (_dir, app, path) = fixture(false).await?;
+        enable_limit_sync(&app);
+        let accounts = super::collect_accounts(&app);
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].sync_max_connections);
+        let mut state = ExpiryState::default();
+        state.pending_connections.insert(account_key(&accounts[0]), 5);
+        let mut next = tokio::time::Instant::now();
+
+        assert!(super::persist_pending_limits(&app, &accounts, &mut state, &mut next).await);
+
+        assert!(state.pending_connections.is_empty());
+        assert_eq!(app.app_config.sources.load().inputs[0].max_connections, 5);
+        assert!(tokio::fs::read_to_string(&path).await?.contains("max_connections: 5"));
+        Ok(())
     }
 
     #[test]

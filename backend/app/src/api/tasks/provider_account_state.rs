@@ -5,7 +5,7 @@ use crate::{
         source_yml_patch::{apply_runtime_source_patches, execute_source_yml_patches_locked, SourcesYmlPatch},
     },
     config_loader::auto_write_allowed,
-    model::{ConfigInput, SourcesConfig},
+    model::{ConfigInput, ConfigInputFlags, SourcesConfig},
     repository::{get_csv_file_path, BatchAccountStateUpdate},
 };
 use shared::{
@@ -190,6 +190,7 @@ async fn persist_group(
                 url: Some(account.url.to_string()),
                 exp_date: observation.exp_date,
                 disable: observation.is_persistent_block(),
+                max_connections: None,
             });
         }
         accepted.push((observation, to_file));
@@ -244,6 +245,84 @@ async fn persist_group(
                 }
             }
         }
+    }
+}
+
+/// Connection limit a provider reported for one account.
+#[derive(Debug, Clone)]
+pub(super) struct ReportedConnectionLimit {
+    pub name: Arc<str>,
+    pub identity: shared::model::ProviderAccountIdentity,
+    pub max_connections: u16,
+}
+
+/// Applies a reported limit to the running provider pool and stores it in the file of the account.
+///
+/// Running streams keep their connection; a lower limit only holds back new ones. Without
+/// permission to write the file on its own, only the running configuration changes. An account
+/// that is gone, has other credentials or no longer asks for the sync is left alone.
+pub(super) async fn persist_connection_limit(
+    app_state: &Arc<AppState>,
+    reported: &ReportedConnectionLimit,
+) -> Result<(), TuliproxError> {
+    let sources = app_state.app_config.sources.load_full();
+    let Some(owner) = find_owner(&sources, &reported.name) else { return Ok(()) };
+    let batch = owner.t_batch_url.clone();
+    let path = match &batch {
+        Some(batch_url) => get_csv_file_path(batch_url).map_err(|err| TuliproxError::ConfigInput(err.to_string()))?,
+        None => PathBuf::from(&app_state.app_config.paths.load().sources_file_path),
+    };
+    let guard = app_state.app_config.file_locks.write_lock(&path).await;
+    // Looked up again under the lock, a save may have changed the account meanwhile.
+    let sources = app_state.app_config.sources.load_full();
+    let Some(input) = find_owner(&sources, &reported.name)
+        .filter(|input| input.t_batch_url == batch && input.has_flag(ConfigInputFlags::SyncMaxConnections))
+    else {
+        return Ok(());
+    };
+    let Some(slot) = input.account_slots().find(|slot| *slot.name == reported.name) else { return Ok(()) };
+    if shared::model::ProviderAccountIdentity::new(slot.url, slot.username, slot.password) != reported.identity {
+        return Ok(());
+    }
+    let previous = slot.max_connections;
+    let limit_patch = SourcesYmlPatch::SetFetchedMaxConnections {
+        input_name: Arc::clone(&input.name),
+        account_name: Arc::clone(&reported.name),
+        identity: reported.identity,
+        max_connections: reported.max_connections,
+    };
+    apply_runtime_source_patches(&app_state.app_config, std::slice::from_ref(&limit_patch))?;
+    app_state.active_provider.update_config(&app_state.app_config);
+    if previous != reported.max_connections {
+        log::info!(
+            "Provider account {}: max_connections changed from {previous} to {}",
+            reported.name,
+            reported.max_connections
+        );
+    }
+    if !auto_write_allowed(&app_state.app_config, &path, "provider connection limits") {
+        return Ok(());
+    }
+    if batch.is_none() {
+        execute_source_yml_patches_locked(&app_state.app_config, &path, &[limit_patch], &guard).await?;
+        return Ok(());
+    }
+    let update = BatchAccountStateUpdate {
+        identity: reported.identity,
+        account_name: Arc::clone(&reported.name),
+        username: slot.username.map(ToString::to_string),
+        password: slot.password.map(ToString::to_string),
+        url: Some(slot.url.to_string()),
+        exp_date: None,
+        disable: false,
+        max_connections: Some(reported.max_connections),
+    };
+    let receipt =
+        csv_patch_batch_update_account_states(app_state, &guard, InputType::XtreamBatch, &path, &[update]).await?;
+    if receipt.matched.contains(&reported.identity) {
+        Ok(())
+    } else {
+        Err(TuliproxError::ConfigInput(format!("Account {} is missing or changed in alias CSV", reported.name)))
     }
 }
 
@@ -333,6 +412,101 @@ pub(super) mod tests {
         app.app_config.file_locks.mark_internal_write_content(&path, content.as_bytes()).await;
         app.active_provider.update_config(&app.app_config);
         Ok((dir, app, path))
+    }
+
+    pub(in crate::api::tasks) fn enable_limit_sync(app: &AppState) {
+        app.app_config.sources.rcu(|sources| {
+            let mut next = (**sources).clone();
+            for input in &mut next.inputs {
+                Arc::make_mut(input).options = Some(crate::model::ConfigInputOptions::from(
+                    &shared::model::ConfigInputOptionsDto {
+                        sync_max_connections: true,
+                        ..shared::model::ConfigInputOptionsDto::default()
+                    },
+                ));
+            }
+            next
+        });
+    }
+
+    fn reported(name: &str, user: &str, pass: &str, max_connections: u16) -> ReportedConnectionLimit {
+        ReportedConnectionLimit {
+            name: Arc::from(name),
+            identity: shared::model::ProviderAccountIdentity::new("http://provider", Some(user), Some(pass)),
+            max_connections,
+        }
+    }
+
+    fn runtime_limits(app: &AppState) -> Vec<u16> {
+        app.app_config.sources.load().inputs[0].account_slots().map(|slot| slot.max_connections).collect()
+    }
+
+    #[tokio::test]
+    async fn a_reported_limit_is_applied_and_stored_per_account() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(false).await?;
+        with_alias(&app, &path, YAML_WITH_ALIAS).await?;
+        enable_limit_sync(&app);
+
+        persist_connection_limit(&app, &reported("root", "user", "pass", 3)).await?;
+        persist_connection_limit(&app, &reported("alias", "user2", "pass2", 5)).await?;
+        assert_eq!(runtime_limits(&app), vec![3, 5]);
+
+        persist_connection_limit(&app, &reported("root", "user", "pass", 2)).await?;
+        assert_eq!(runtime_limits(&app), vec![2, 5], "a lower limit is taken over too");
+        let dto: shared::model::SourcesConfigDto = serde_saphyr::from_str(&tokio::fs::read_to_string(&path).await?)?;
+        assert_eq!(dto.inputs[0].max_connections, 2);
+        assert_eq!(dto.inputs[0].aliases.as_ref().map(|aliases| aliases[0].max_connections), Some(5));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reported_limit_is_stored_in_the_alias_csv() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(true).await?;
+        with_alias(&app, &path, CSV_WITH_ALIAS).await?;
+        enable_limit_sync(&app);
+
+        persist_connection_limit(&app, &reported("alias", "user2", "pass2", 4)).await?;
+        persist_connection_limit(&app, &reported("root", "user", "pass", 2)).await?;
+
+        assert_eq!(runtime_limits(&app), vec![2, 4]);
+        let (_, aliases) =
+            crate::repository::csv_read_inputs(InputType::XtreamBatch, path.to_string_lossy().as_ref()).await?;
+        assert_eq!(aliases.iter().map(|alias| alias.max_connections).collect::<Vec<_>>(), vec![2, 4]);
+        assert!(aliases.iter().all(|alias| alias.enabled), "only the limit changes");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reported_limit_needs_the_option_and_the_same_credentials() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(false).await?;
+        let before = (runtime_limits(&app), tokio::fs::read_to_string(&path).await?);
+
+        persist_connection_limit(&app, &reported("root", "user", "pass", 7)).await?;
+        assert_eq!((runtime_limits(&app), tokio::fs::read_to_string(&path).await?), before, "option is off");
+
+        enable_limit_sync(&app);
+        persist_connection_limit(&app, &reported("root", "user", "old", 7)).await?;
+        persist_connection_limit(&app, &reported("gone", "user", "pass", 7)).await?;
+        assert_eq!((runtime_limits(&app), tokio::fs::read_to_string(&path).await?), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reported_limit_stays_out_of_the_file_without_auto_write() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(false).await?;
+        enable_limit_sync(&app);
+        app.app_config.config.rcu(|config| {
+            let mut next = (**config).clone();
+            next.config_auto_write_disabled = true;
+            next
+        });
+        let before = tokio::fs::read_to_string(&path).await?;
+
+        persist_connection_limit(&app, &reported("root", "user", "pass", 6)).await?;
+
+        assert_eq!(runtime_limits(&app), vec![6]);
+        assert_eq!(tokio::fs::read_to_string(&path).await?, before);
+        Ok(())
     }
 
     fn banned() -> ProviderAccountObservation {
