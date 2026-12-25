@@ -1,20 +1,24 @@
 use super::{
-    common::CommonInputForm, libraries_from_text, libraries_to_text, mutate_media_server, ConfigInputFormAction,
-    ConfigInputFormState, LABEL_ACCOUNT_TOKEN, LABEL_ALLOW_RELAY, LABEL_API_KEY, LABEL_CATALOG_OPTIONS,
-    LABEL_INCLUDE_MEDIA_SOURCES, LABEL_LIBRARIES, LABEL_MEDIA_SERVER, LABEL_PAGE_SIZE, LABEL_PREFER_HTTPS,
-    LABEL_REQUEST_DELAY_MS, LABEL_SERVER_ID, LABEL_SERVER_NAME, LABEL_TOKEN, LABEL_USER_ID,
+    collection_groups_from_text, collection_groups_to_text, common::CommonInputForm, libraries_from_text,
+    libraries_to_text, mutate_media_server, ConfigInputFormAction, ConfigInputFormState, LABEL_ACCOUNT_TOKEN,
+    LABEL_ALLOW_RELAY, LABEL_API_KEY, LABEL_CATALOG_OPTIONS, LABEL_COLLECTION_GROUPS, LABEL_INCLUDE_MEDIA_SOURCES,
+    LABEL_LIBRARIES, LABEL_MEDIA_SERVER, LABEL_PAGE_SIZE, LABEL_PREFER_HTTPS, LABEL_REQUEST_DELAY_MS, LABEL_SERVER_ID,
+    LABEL_SERVER_NAME, LABEL_TOKEN, LABEL_USER_ID,
 };
 use crate::{
     app::components::{
         input::Input, number_input::NumberInput, selection_parse_first, Card, DropDownOption, DropDownSelection,
-        HideContent, Select, TitledCard, ToggleSwitch,
+        HideContent, Select, TextArea, TitledCard, ToggleSwitch,
     },
     config_field_child,
     i18n::{use_translation, YewI18n},
 };
-use shared::model::{ConfigInputDto, InputType, MediaServerInputConfigDto};
+use shared::model::{ConfigInputDto, InputType, MediaServerCollectionGroupDto, MediaServerInputConfigDto};
 use std::rc::Rc;
-use yew::{component, html, Callback, Html, Properties, UseReducerHandle};
+use yew::{component, html, use_effect_with, use_state, Callback, Html, Properties, UseReducerHandle};
+
+/// Example shown in the empty collection groups field. Not translated: it is rule syntax.
+const COLLECTION_GROUPS_PLACEHOLDER: &str = "^(Netflix|Disney\\+|Prime Video) (Movies|Shows)$ => $1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaServerVisibleFields {
@@ -29,6 +33,7 @@ pub struct MediaServerVisibleFields {
     pub prefer_https: bool,
     pub allow_relay: bool,
     pub libraries: bool,
+    pub collection_groups: bool,
     pub catalog_options: bool,
     pub include_media_sources: bool,
     pub silo_url_hint: bool,
@@ -48,6 +53,7 @@ pub fn media_server_visible_fields(input_type: InputType) -> MediaServerVisibleF
             prefer_https: true,
             allow_relay: true,
             libraries: true,
+            collection_groups: true,
             catalog_options: true,
             include_media_sources: false,
             silo_url_hint: false,
@@ -64,6 +70,7 @@ pub fn media_server_visible_fields(input_type: InputType) -> MediaServerVisibleF
             prefer_https: false,
             allow_relay: false,
             libraries: true,
+            collection_groups: false,
             catalog_options: true,
             include_media_sources: true,
             silo_url_hint: false,
@@ -80,6 +87,7 @@ pub fn media_server_visible_fields(input_type: InputType) -> MediaServerVisibleF
             prefer_https: false,
             allow_relay: false,
             libraries: true,
+            collection_groups: false,
             catalog_options: true,
             include_media_sources: true,
             silo_url_hint: true,
@@ -96,6 +104,7 @@ pub fn media_server_visible_fields(input_type: InputType) -> MediaServerVisibleF
             prefer_https: false,
             allow_relay: false,
             libraries: false,
+            collection_groups: false,
             catalog_options: false,
             include_media_sources: false,
             silo_url_hint: false,
@@ -154,6 +163,51 @@ pub fn media_server_flavor_options(selected: InputType, translate: &YewI18n) -> 
             })
             .collect(),
     )
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct CollectionGroupsFieldProps {
+    rules: Vec<MediaServerCollectionGroupDto>,
+    readonly: bool,
+    #[prop_or_default]
+    on_change: Callback<Vec<MediaServerCollectionGroupDto>>,
+}
+
+/// Edits `media_server.collection_groups` as text, one rule per line (`pattern => group`).
+///
+/// The typed text is kept here, because the rules drop blank lines and spaces: a text rebuilt
+/// from the rules on every keystroke would swallow a new line before its rule is typed.
+#[component]
+fn CollectionGroupsField(props: &CollectionGroupsFieldProps) -> Html {
+    let translate = use_translation();
+    let text = use_state(|| collection_groups_to_text(&props.rules));
+
+    {
+        // Follow rules that changed outside this field, such as another input being loaded.
+        let text = text.clone();
+        use_effect_with(props.rules.clone(), move |rules| {
+            if collection_groups_from_text(&text) != *rules {
+                text.set(collection_groups_to_text(rules));
+            }
+        });
+    }
+
+    let on_change = {
+        let text = text.clone();
+        let on_change = props.on_change.clone();
+        Callback::from(move |value: String| {
+            let rules = collection_groups_from_text(&value);
+            text.set(value);
+            on_change.emit(rules);
+        })
+    };
+
+    html! {
+        <TextArea name="media_server_collection_groups" field_id={Some("MEDIA_SERVER.COLLECTION_GROUPS".to_string())}
+            label={Some(translate.t(LABEL_COLLECTION_GROUPS))} value={(*text).clone()} rows={Some(4)}
+            placeholder={Some(COLLECTION_GROUPS_PLACEHOLDER.to_string())} readonly={props.readonly}
+            on_change={Some(on_change)} />
+    }
 }
 
 #[derive(Properties, Clone)]
@@ -285,6 +339,11 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
                         { text_field(translate.t(LABEL_LIBRARIES), "MEDIA_SERVER.LIBRARIES", libraries) }
                     </Card>
                 }
+                if visible.collection_groups {
+                    <Card class="tp__config-view__card">
+                        <CollectionGroupsField rules={media_server.collection_groups.clone()} readonly={true} />
+                    </Card>
+                }
                 if visible.catalog_options {
                     <Card class="tp__config-view__card">
                         <TitledCard title={translate.t(LABEL_CATALOG_OPTIONS)}>
@@ -326,6 +385,16 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
         Callback::from(move |value: String| {
             let media_server = mutate_media_server(&state.form.media_server, |config| {
                 config.libraries = libraries_from_text(&value, &config.libraries);
+            });
+            state.dispatch(ConfigInputFormAction::MediaServer(media_server));
+        })
+    };
+
+    let on_collection_groups = {
+        let state = state.clone();
+        Callback::from(move |rules: Vec<MediaServerCollectionGroupDto>| {
+            let media_server = mutate_media_server(&state.form.media_server, |config| {
+                config.collection_groups = rules;
             });
             state.dispatch(ConfigInputFormAction::MediaServer(media_server));
         })
@@ -383,6 +452,12 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
                 <Card class="tp__config-view__card">
                     <Input name="media_server_libraries" field_id={Some("MEDIA_SERVER.LIBRARIES".to_string())}
                         label={Some(translate.t(LABEL_LIBRARIES))} value={libraries} on_change={Some(on_libraries)} />
+                </Card>
+            }
+            if visible.collection_groups {
+                <Card class="tp__config-view__card">
+                    <CollectionGroupsField rules={media_server.collection_groups.clone()} readonly={false}
+                        on_change={on_collection_groups} />
                 </Card>
             }
             if visible.catalog_options {
@@ -464,6 +539,7 @@ mod tests {
         assert!(plex.prefer_https);
         assert!(plex.allow_relay);
         assert!(plex.libraries);
+        assert!(plex.collection_groups);
         assert!(plex.catalog_options);
         assert!(!plex.include_media_sources);
         assert!(!plex.silo_url_hint);
@@ -481,6 +557,7 @@ mod tests {
             assert!(!fields.prefer_https);
             assert!(!fields.allow_relay);
             assert!(fields.libraries);
+            assert!(!fields.collection_groups);
             assert!(fields.catalog_options);
             assert!(fields.include_media_sources);
             assert!(!fields.silo_url_hint);
@@ -498,6 +575,7 @@ mod tests {
         assert!(!silo.prefer_https);
         assert!(!silo.allow_relay);
         assert!(silo.libraries);
+        assert!(!silo.collection_groups);
         assert!(silo.catalog_options);
         assert!(silo.include_media_sources);
         assert!(silo.silo_url_hint);

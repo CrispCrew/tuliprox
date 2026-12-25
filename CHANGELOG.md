@@ -40,8 +40,8 @@
 - **Plex collections as groups.** A Plex input can publish the members of collections in groups of their own instead of
   the group of their library. `media_server.collection_groups` lists the collections by a regular expression on their
   title and names the group, for example one group per streaming service from the collections Kometa maintains. Smart
-  collections work, and the episodes of a show follow the show. See
-  [Collection groups](docs/src/configuration/source.md#collection-groups).
+  collections work, and the episodes of a show follow the show. The source editor has a field for the rules, one per
+  line as `pattern => group`. See [Collection groups](docs/src/configuration/source.md#collection-groups).
 - Fixed: the MCP tools `list_mapping_files` and `list_template_files` no longer cut a long answer. They leave the texts
   out then, and `name` reads a single file.
 - Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).

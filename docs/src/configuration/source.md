@@ -1837,6 +1837,9 @@ inputs:
 * The groups are assigned while the input is read, before `filter`, `rename`, `mapping` and `sort` of a target run,
   so those see the new group names.
 
+In the Web UI the rules are edited in the source editor of the Plex input, in the field **Collection groups**: one
+rule per line, written as `pattern => group`, or only the pattern for a rule without a group name.
+
 Each update asks the server for the collections of every selected library and for the members of every matching
 collection. These requests are paged by `catalog.page_size` and paused by `catalog.request_delay_ms` like the other
 catalog requests. An error in one of them fails the input update.

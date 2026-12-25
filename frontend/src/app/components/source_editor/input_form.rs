@@ -44,8 +44,9 @@ use shared::{
     model::{
         AccountDisableReason, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
         ConfigInputUpdateQualityDto, ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup,
-        InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy,
-        PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
+        InputFetchMethod, InputType, MediaServerCollectionGroupDto, MediaServerInputConfigDto,
+        MediaServerLibrarySelector, OnConnectErrorPolicy, PluginSummaryDto, ProviderUrlSelectionPolicy,
+        StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
     },
     utils::{Internable, BATCH_SCHEME_PREFIX},
 };
@@ -146,6 +147,7 @@ const LABEL_TYPE: &str = "LABEL.TYPE";
 const LABEL_CLUSTER: &str = "LABEL.CLUSTER";
 const LABEL_MEDIA_SERVER: &str = "LABEL.MEDIA_SERVER";
 const LABEL_LIBRARIES: &str = "LABEL.LIBRARIES";
+const LABEL_COLLECTION_GROUPS: &str = "LABEL.COLLECTION_GROUPS";
 const LABEL_TOKEN: &str = "LABEL.TOKEN";
 const LABEL_API_KEY: &str = "LABEL.API_KEY";
 const LABEL_USER_ID: &str = "LABEL.USER_ID";
@@ -231,6 +233,40 @@ fn libraries_from_text(value: &str, previous: &[MediaServerLibrarySelector]) -> 
                 })
                 .cloned()
                 .unwrap_or_else(|| MediaServerLibrarySelector::Name(name.to_string()))
+        })
+        .collect()
+}
+
+/// Separates the pattern from the group name on a line of the collection groups text.
+const COLLECTION_GROUP_SEPARATOR: &str = "=>";
+
+/// One rule per line, `pattern => group`, or only the pattern for a rule without a group name.
+fn collection_groups_to_text(rules: &[MediaServerCollectionGroupDto]) -> String {
+    rules
+        .iter()
+        .map(|rule| match rule.group.as_deref().map(str::trim).filter(|group| !group.is_empty()) {
+            Some(group) => format!("{} {COLLECTION_GROUP_SEPARATOR} {group}", rule.pattern.trim()),
+            None => rule.pattern.trim().to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads the text of [`collection_groups_to_text`]. The last `=>` of a line separates the group
+/// name, so a pattern may contain `=>` as long as a group name follows. Lines without a pattern
+/// are skipped.
+fn collection_groups_from_text(value: &str) -> Vec<MediaServerCollectionGroupDto> {
+    value
+        .lines()
+        .filter_map(|line| {
+            let (pattern, group) = match line.rsplit_once(COLLECTION_GROUP_SEPARATOR) {
+                Some((pattern, group)) => (pattern.trim(), Some(group.trim()).filter(|group| !group.is_empty())),
+                None => (line.trim(), None),
+            };
+            (!pattern.is_empty()).then(|| MediaServerCollectionGroupDto {
+                pattern: pattern.to_string(),
+                group: group.map(str::to_string),
+            })
         })
         .collect()
 }
@@ -1865,6 +1901,38 @@ mod tests {
         let libraries = libraries_from_text("Movies, Kids", &previous);
 
         assert_eq!(libraries, vec![detailed, MediaServerLibrarySelector::Name("Kids".to_string())]);
+    }
+
+    #[test]
+    fn collection_groups_text_round_trips_rules_in_order() {
+        let rules = vec![
+            MediaServerCollectionGroupDto {
+                pattern: r"^(Netflix|Crave) (Movies|Shows)$".to_string(),
+                group: Some("$1".to_string()),
+            },
+            MediaServerCollectionGroupDto { pattern: "^Staff Picks$".to_string(), group: None },
+        ];
+
+        let text = collection_groups_to_text(&rules);
+
+        assert_eq!(text, "^(Netflix|Crave) (Movies|Shows)$ => $1\n^Staff Picks$");
+        assert_eq!(collection_groups_from_text(&text), rules);
+    }
+
+    #[test]
+    fn collection_groups_from_text_skips_blank_lines_and_splits_at_the_last_separator() {
+        let rules =
+            collection_groups_from_text("\n  ^Netflix  =>  Netflix  \n\n => Orphan\n^A=>B => C\n^Apple TV =>\n");
+
+        assert_eq!(
+            rules,
+            vec![
+                MediaServerCollectionGroupDto { pattern: "^Netflix".to_string(), group: Some("Netflix".to_string()) },
+                MediaServerCollectionGroupDto { pattern: "^A=>B".to_string(), group: Some("C".to_string()) },
+                MediaServerCollectionGroupDto { pattern: "^Apple TV".to_string(), group: None },
+            ]
+        );
+        assert_eq!(collection_groups_from_text("  \n"), Vec::new());
     }
 
     fn provider(name: &str) -> ConfigProviderDto {
