@@ -377,6 +377,12 @@ impl ConfigInputDto {
                     self.name
                 )));
             }
+            if options.sync_exp_date && !self.input_type.is_xtream() {
+                return Err(TuliproxError::ConfigInput(format!(
+                    "`sync_exp_date` is supported only for Xtream inputs (input: {})",
+                    self.name
+                )));
+            }
             if options.sync_max_connections && !self.input_type.is_xtream() {
                 return Err(TuliproxError::ConfigInput(format!(
                     "`sync_max_connections` is supported only for Xtream inputs (input: {})",

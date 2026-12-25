@@ -10,7 +10,12 @@ use shared::{
     defaults::{default_probe_user_priority, default_user_priority},
     utils::Internable,
 };
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 use tuliprox_core::model::{Config, PlaybackKind, PlaybackRequestOutcome, SharedSubscriberId};
 
 #[tokio::test]
@@ -124,6 +129,46 @@ async fn test_probe_preemption_releases_capacity_and_cancels_immediately() {
     assert!(probe_token.is_cancelled(), "probe token should be cancelled immediately after preemption");
 
     manager.release_connection(&user_addr);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_held_between_requests_counts_as_in_use() {
+    let app_cfg = create_test_app_config_single_provider_pool();
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveProviderManager::new(&app_cfg, &event_manager);
+    let input_name = "provider_1".intern();
+    let owner = "session-owner-1";
+    let addr: SocketAddr = "127.0.0.1:43111".parse().unwrap();
+    let in_use = || manager.slots_in_use().get(&input_name).copied().unwrap_or(0);
+    let mut published = HashMap::new();
+
+    manager.refresh_provider_reservation(&input_name, owner, 15);
+    manager.confirm_playback_activity(owner);
+    for first_request in [true, false] {
+        let handle = manager
+            .acquire_connection_with_grace_for_session(
+                &input_name,
+                &addr,
+                false,
+                default_user_priority(),
+                ConnectionKind::Normal,
+                Some(owner),
+            )
+            .expect("the owner reaches its provider");
+        assert_eq!(handle.allocation.get_provider_name().as_deref(), Some(input_name.as_ref()));
+        assert_eq!(in_use(), 1, "the connection and the held slot are one slot");
+        let expected = if first_request { vec![(Arc::clone(&input_name), 1)] } else { Vec::new() };
+        assert_eq!(manager.take_slot_changes(&mut published), expected);
+        manager.release_connection(&addr);
+        assert_eq!(manager.get_provider_connections_count(), 0);
+        assert_eq!(in_use(), 1, "the slot stays in use between two requests");
+        assert_eq!(manager.take_slot_changes(&mut published), Vec::new());
+    }
+
+    tokio::time::advance(Duration::from_secs(16)).await;
+    assert_eq!(in_use(), 0);
+    assert_eq!(manager.take_slot_changes(&mut published), vec![(input_name, 0)]);
+    assert_eq!(manager.take_slot_changes(&mut published), Vec::new());
 }
 
 #[tokio::test(start_paused = true)]

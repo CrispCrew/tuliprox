@@ -39,6 +39,11 @@
 - Selected targets on the update page are green in every theme, and the Failover Groups page uses the common button colours.
 - **Connections in use per input.** The input list shows the used and available connections of every login live, and
   their sum over the main login and all aliases.
+- The connection count of a provider account no longer drops to zero between the requests of an HLS playback. The
+  dashboard, the health badge and the `provider.connection.changed` event count the slot the playback holds.
+- **Expiration date from the provider.** With `options.sync_exp_date: true` an Xtream input takes the expiration of the
+  root and every alias from the provider once a day, and enables an account again that was disabled after it expired and
+  has been renewed since.
 - **Connection limit from the provider.** With `options.sync_max_connections: true` an Xtream input checks its accounts
   once a day and takes over the `max_connections` the provider reports, for the root and every alias. See
   [Connection limit from the provider](docs/src/configuration/source.md#connection-limit-from-the-provider).

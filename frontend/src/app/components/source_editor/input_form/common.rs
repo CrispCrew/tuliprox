@@ -12,9 +12,9 @@ use super::{
     LABEL_REDIRECT_SIGNING_SIGNATURE_PARAM, LABEL_REDIRECT_SIGNING_SUBJECT, LABEL_REDIRECT_SIGNING_TEMPLATE,
     LABEL_REDIRECT_SIGNING_TOKEN_PARAM, LABEL_REDIRECT_SIGNING_TTL_SECS, LABEL_RESOLVE, LABEL_RESOLVE_BACKGROUND,
     LABEL_RESOLVE_DELAY_SEC, LABEL_RESOLVE_FILTER, LABEL_RESOLVE_SERIES, LABEL_RESOLVE_TMDB, LABEL_RESOLVE_VOD,
-    LABEL_SEQUENTIAL_GROUP, LABEL_SERIES, LABEL_SKIP, LABEL_SYNC_MAX_CONNECTIONS, LABEL_UPDATE_QUALITY, LABEL_URL,
-    LABEL_USERNAME, LABEL_USER_AGENT_STREAM_INDEX, LABEL_VOD, LABEL_XTREAM_LIVE_STREAM_USE_PREFIX,
-    LABEL_XTREAM_LIVE_STREAM_WITHOUT_EXTENSION,
+    LABEL_SEQUENTIAL_GROUP, LABEL_SERIES, LABEL_SKIP, LABEL_SYNC_EXP_DATE, LABEL_SYNC_MAX_CONNECTIONS,
+    LABEL_UPDATE_QUALITY, LABEL_URL, LABEL_USERNAME, LABEL_USER_AGENT_STREAM_INDEX, LABEL_VOD,
+    LABEL_XTREAM_LIVE_STREAM_USE_PREFIX, LABEL_XTREAM_LIVE_STREAM_WITHOUT_EXTENSION,
 };
 use crate::{
     app::components::{
@@ -770,7 +770,10 @@ fn xtream_options_readonly(
             { config_field_bool!(state.form, translate.t(LABEL_VOD), skip_vod) }
             { config_field_bool!(state.form, translate.t(LABEL_SERIES), skip_series) }
         </div></TitledCard>
-        { config_field_bool!(state.form, translate.t(LABEL_SYNC_MAX_CONNECTIONS), sync_max_connections) }
+        <div class="tp__config-view__cols-2">
+            { config_field_bool!(state.form, translate.t(LABEL_SYNC_MAX_CONNECTIONS), sync_max_connections) }
+            { config_field_bool!(state.form, translate.t(LABEL_SYNC_EXP_DATE), sync_exp_date) }
+        </div>
         {update_quality}
         <TitledCard title={translate.t(LABEL_LIVE_STREAMS)}><div class="tp__config-view__cols-2">
             { config_field_bool!(state.form, translate.t(LABEL_XTREAM_LIVE_STREAM_USE_PREFIX), xtream_live_stream_use_prefix) }
@@ -814,7 +817,10 @@ fn xtream_options_editable(
             { edit_field_bool!(state, translate.t(LABEL_VOD), skip_vod, ConfigInputOptionsFormAction::SkipVod) }
             { edit_field_bool!(state, translate.t(LABEL_SERIES), skip_series, ConfigInputOptionsFormAction::SkipSeries) }
         </div></TitledCard>
-        { edit_field_bool!(state, translate.t(LABEL_SYNC_MAX_CONNECTIONS), sync_max_connections, ConfigInputOptionsFormAction::SyncMaxConnections) }
+        <div class="tp__config-view__cols-2">
+            { edit_field_bool!(state, translate.t(LABEL_SYNC_MAX_CONNECTIONS), sync_max_connections, ConfigInputOptionsFormAction::SyncMaxConnections) }
+            { edit_field_bool!(state, translate.t(LABEL_SYNC_EXP_DATE), sync_exp_date, ConfigInputOptionsFormAction::SyncExpDate) }
+        </div>
         {update_quality}
         <TitledCard title={translate.t(LABEL_LIVE_STREAMS)}><div class="tp__config-view__cols-2">
             { edit_field_bool!(state, translate.t(LABEL_XTREAM_LIVE_STREAM_USE_PREFIX), xtream_live_stream_use_prefix, ConfigInputOptionsFormAction::XtreamLiveStreamUsePrefix) }

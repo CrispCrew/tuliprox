@@ -421,6 +421,10 @@ pub struct ConfigInputOptionsDto {
     /// the provider.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sync_max_connections: bool,
+    /// Xtream only: takes `exp_date` of the root and every alias from the account info of the
+    /// provider, and enables an expired account again after its renewal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_exp_date: bool,
     #[serde(default, skip_serializing_if = "FlussonicHlsCatchup::is_native")]
     pub flussonic_hls_catchup: FlussonicHlsCatchup,
     #[serde(
@@ -497,6 +501,7 @@ impl Default for ConfigInputOptionsDto {
             xtream_live_stream_without_extension: false,
             disable_hls_streaming: false,
             sync_max_connections: false,
+            sync_exp_date: false,
             flussonic_hls_catchup: FlussonicHlsCatchup::Native,
             flussonic_hls_catchup_max_duration_secs: default_flussonic_hls_catchup_max_duration_secs(),
             user_agent_stream_index: false,
@@ -535,6 +540,7 @@ impl ConfigInputOptionsDto {
             && !self.xtream_live_stream_without_extension
             && !self.disable_hls_streaming
             && !self.sync_max_connections
+            && !self.sync_exp_date
             && FlussonicHlsCatchup::is_native(&self.flussonic_hls_catchup)
             && is_default_flussonic_hls_catchup_max_duration_secs(&self.flussonic_hls_catchup_max_duration_secs)
             && !self.user_agent_stream_index
@@ -567,6 +573,7 @@ impl ConfigInputOptionsDto {
         self.xtream_live_stream_without_extension = false;
         self.disable_hls_streaming = false;
         self.sync_max_connections = false;
+        self.sync_exp_date = false;
         self.flussonic_hls_catchup = FlussonicHlsCatchup::Native;
         self.flussonic_hls_catchup_max_duration_secs = default_flussonic_hls_catchup_max_duration_secs();
         self.user_agent_stream_index = false;

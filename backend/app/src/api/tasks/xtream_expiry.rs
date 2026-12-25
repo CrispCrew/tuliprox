@@ -1,3 +1,4 @@
+use super::provider_account_state::{is_renewable, persist_reported_value, AccountValue, ReportedAccountValue};
 use crate::{api::model::AppState, iptv::xtream::get_xtream_stream_url_base, utils::request};
 use chrono::Utc;
 use log::{debug, warn};
@@ -28,6 +29,10 @@ struct Account {
     max_connections: u16,
     /// `options.sync_max_connections` of the input.
     sync_max_connections: bool,
+    /// `options.sync_exp_date` of the input.
+    sync_exp_date: bool,
+    /// Disabled after it expired; queried only to notice its renewal.
+    renewable: bool,
     panel: Arc<str>,
     /// Route of the account, taken from one snapshot when the account was collected. `None` when
     /// the input or account is no longer part of that snapshot.
@@ -35,6 +40,10 @@ struct Account {
 }
 
 impl Account {
+    const fn sync_options(&self) -> SyncOptions {
+        SyncOptions { max_connections: self.sync_max_connections, exp_date: self.sync_exp_date }
+    }
+
     fn identity(&self) -> shared::model::ProviderAccountIdentity {
         shared::model::ProviderAccountIdentity::new(&self.source_url, Some(&self.username), Some(&self.password))
     }
@@ -59,6 +68,34 @@ struct ExpiryState {
     pending_expiry: HashMap<String, i64>,
     /// Reported connection limits that are not stored yet.
     pending_connections: HashMap<String, u16>,
+    /// New expirations of disabled accounts that are not stored yet.
+    pending_renewals: HashMap<String, i64>,
+    /// The sync options an account was last queried with. An option that was switched on since
+    /// queries the account right away instead of after the refresh interval.
+    synced_with: HashMap<String, SyncOptions>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SyncOptions {
+    max_connections: bool,
+    exp_date: bool,
+}
+
+impl SyncOptions {
+    const fn any(self) -> bool { self.max_connections || self.exp_date }
+
+    /// Whether `self` asks for a value that `previous` did not ask for.
+    const fn adds_to(self, previous: Self) -> bool {
+        (self.max_connections && !previous.max_connections) || (self.exp_date && !previous.exp_date)
+    }
+
+    const fn both(self, other: Self) -> Self {
+        Self {
+            max_connections: self.max_connections && other.max_connections,
+            exp_date: self.exp_date && other.exp_date,
+        }
+    }
 }
 
 /// What one account query returned; `None` for a value the panel did not report.
@@ -66,6 +103,8 @@ struct ExpiryState {
 struct FetchedAccount {
     exp_date: Option<i64>,
     max_connections: Option<u16>,
+    /// Neither expired nor reported as blocked.
+    usable: bool,
 }
 
 pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationToken) {
@@ -98,7 +137,7 @@ pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationT
             .await;
             super::provider_account_state::persist_provider_account_observations(&app_state).await;
             state_dirty |= persist_pending_updates(&app_state, &accounts, &mut state, &mut next_persist, now).await;
-            state_dirty |= persist_pending_limits(&app_state, &accounts, &mut state, &mut next_limit_persist).await;
+            state_dirty |= persist_pending_values(&app_state, &accounts, &mut state, &mut next_limit_persist).await;
             if state_dirty {
                 match save_state(&app_state, &state).await {
                     Ok(()) => state_dirty = false,
@@ -114,6 +153,7 @@ pub fn exec_xtream_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationT
     });
 }
 
+#[allow(clippy::too_many_lines)]
 async fn fetch_due_accounts(
     app_state: &Arc<AppState>,
     accounts: &[Account],
@@ -130,8 +170,10 @@ async fn fetch_due_accounts(
         let last_refresh = state.last_refresh.get(&key).copied();
         let last_attempt = state.last_attempt.get(&key).copied();
         let probe_requested = app_state.active_provider.is_account_probe_requested(&account.name);
-        let limit_due = account.sync_max_connections && is_probe_due(last_refresh, last_attempt, now);
-        if !limit_due && !is_expiry_refresh_due(account.exp_date, last_refresh, last_attempt, now) {
+        let sync = account.sync_options();
+        let switched_on = sync.adds_to(state.synced_with.get(&key).copied().unwrap_or_default());
+        let sync_due = switched_on || sync.any() && is_probe_due(last_refresh, last_attempt, now);
+        if !sync_due && !is_expiry_refresh_due(account.exp_date, last_refresh, last_attempt, now) {
             if !probe_requested {
                 continue;
             }
@@ -168,12 +210,24 @@ async fn fetch_due_accounts(
             continue;
         }
         *state_dirty = false;
+        if sync.any() {
+            state.synced_with.insert(key.clone(), sync);
+            *state_dirty = true;
+        }
         let previous_panel_next = panel_next.insert(panel.clone(), tokio::time::Instant::now() + PANEL_INTERVAL);
         app_state.active_provider.clear_account_probe(&account.name);
         let (urgent, result_changed) = match fetch_account(app_state, account, &url, route).await {
             Ok(fetched) => {
                 let limit_changed = note_connection_limit(state, account, &key, fetched.max_connections);
-                if let Some(exp_date) = fetched.exp_date {
+                if account.renewable {
+                    // Its new expiration is stored together with enabling it. Stored alone, the
+                    // account would no longer count as expired and stay disabled.
+                    let renewed = fetched.exp_date.filter(|_| fetched.usable);
+                    if let Some(exp_date) = renewed {
+                        state.pending_renewals.insert(key, exp_date);
+                    }
+                    (false, limit_changed || renewed.is_some())
+                } else if let Some(exp_date) = fetched.exp_date {
                     let pending_was_empty = state.pending_expiry.is_empty();
                     state.pending_expiry.insert(key, exp_date);
                     let expired = is_expired_at(exp_date, Utc::now().timestamp());
@@ -271,33 +325,38 @@ fn note_connection_limit(state: &mut ExpiryState, account: &Account, key: &str, 
     }
 }
 
-/// Applies and stores the queued limits; a limit that could not be stored is retried later.
-async fn persist_pending_limits(
+/// Applies and stores the queued renewals and limits; a value that could not be stored is retried later.
+async fn persist_pending_values(
     app_state: &Arc<AppState>,
     accounts: &[Account],
     state: &mut ExpiryState,
     next_persist: &mut tokio::time::Instant,
 ) -> bool {
-    if state.pending_connections.is_empty() || tokio::time::Instant::now() < *next_persist {
+    if (state.pending_connections.is_empty() && state.pending_renewals.is_empty())
+        || tokio::time::Instant::now() < *next_persist
+    {
         return false;
     }
     let mut changed = false;
     for account in accounts {
         let key = account_key(account);
-        let Some(max_connections) = state.pending_connections.get(&key).copied() else { continue };
-        let reported = super::provider_account_state::ReportedConnectionLimit {
-            name: Arc::clone(&account.name),
-            identity: account.identity(),
-            max_connections,
-        };
-        match super::provider_account_state::persist_connection_limit(app_state, &reported).await {
-            Ok(()) => {
-                state.pending_connections.remove(&key);
-                changed = true;
-            }
-            Err(err) => {
-                warn!("Failed to persist max_connections of {}: {err}", account.name);
-                *next_persist = tokio::time::Instant::now() + PERSIST_INTERVAL;
+        let renewal = state.pending_renewals.get(&key).copied().map(AccountValue::Renewal);
+        let limit = state.pending_connections.get(&key).copied().map(AccountValue::MaxConnections);
+        for value in [renewal, limit].into_iter().flatten() {
+            let reported =
+                ReportedAccountValue { name: Arc::clone(&account.name), identity: account.identity(), value };
+            match persist_reported_value(app_state, &reported).await {
+                Ok(()) => {
+                    match value {
+                        AccountValue::Renewal(_) => drop(state.pending_renewals.remove(&key)),
+                        AccountValue::MaxConnections(_) => drop(state.pending_connections.remove(&key)),
+                    }
+                    changed = true;
+                }
+                Err(err) => {
+                    warn!("Failed to persist {value:?} of {}: {err}", account.name);
+                    *next_persist = tokio::time::Instant::now() + PERSIST_INTERVAL;
+                }
             }
         }
     }
@@ -330,6 +389,7 @@ fn prune_state(state: &mut ExpiryState, accounts: &[Account], now: i64) -> bool 
         + state.last_attempt.len()
         + state.pending_expiry.len()
         + state.pending_connections.len()
+        + state.pending_renewals.len()
         + state.panel_last_attempt.len()
         + state.cooldown_until.len();
     let active_keys = accounts.iter().map(account_key).collect::<HashSet<_>>();
@@ -338,6 +398,15 @@ fn prune_state(state: &mut ExpiryState, accounts: &[Account], now: i64) -> bool 
     state.last_attempt.retain(|key, _| active_keys.contains(key));
     state.pending_expiry.retain(|key, _| active_keys.contains(key));
     state.pending_connections.retain(|key, _| active_keys.contains(key));
+    state.pending_renewals.retain(|key, _| active_keys.contains(key));
+    let previous_sync = state.synced_with.clone();
+    let current_sync = accounts.iter().map(|account| (account_key(account), account.sync_options()));
+    state.synced_with = current_sync
+        .filter_map(|(key, sync)| {
+            let kept = sync.both(previous_sync.get(&key).copied()?);
+            kept.any().then_some((key, kept))
+        })
+        .collect();
     state.panel_last_attempt.retain(|panel, _| active_panels.contains(panel));
     state.cooldown_until.retain(|panel, until| active_panels.contains(panel) && *until > now);
     previous_len
@@ -345,8 +414,10 @@ fn prune_state(state: &mut ExpiryState, accounts: &[Account], now: i64) -> bool 
             + state.last_attempt.len()
             + state.pending_expiry.len()
             + state.pending_connections.len()
+            + state.pending_renewals.len()
             + state.panel_last_attempt.len()
             + state.cooldown_until.len()
+        || previous_sync != state.synced_with
 }
 
 /// An input in maintenance keeps its throttle state (pruning sees every account) but is
@@ -356,6 +427,7 @@ fn retain_queryable(app_state: &AppState, accounts: &mut Vec<Account>) {
 }
 
 fn collect_accounts(app_state: &AppState) -> Vec<Account> {
+    let now = Utc::now().timestamp();
     let snapshot = app_state.proxy_snapshot();
     let sources = app_state.app_config.sources.load();
     sources
@@ -365,12 +437,16 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
         .flat_map(|input| {
             let panel = Arc::<str>::from(panel_identity(&input.url, &input.name));
             let snapshot = Arc::clone(&snapshot);
+            let sync_exp_date = input.has_flag(crate::model::ConfigInputFlags::SyncExpDate);
             input
                 .account_slots()
-                // An automatically disabled root is still probed: a renewed line is what re-enables it.
-                // A manually disabled root is never queried. Aliases need their own flag.
-                .filter(|slot| !slot.manually_disabled && (slot.is_root || slot.account_enabled))
-                .filter_map(move |slot| {
+                // An automatically disabled root is still probed, an alias only when the sync looks
+                // for its renewal. A manually disabled account is never queried.
+                .map(move |slot| (sync_exp_date && is_renewable(&slot, now), slot))
+                .filter(|(renewable, slot)| {
+                    !slot.manually_disabled && (slot.is_root || slot.account_enabled || *renewable)
+                })
+                .filter_map(move |(renewable, slot)| {
                     let (username, password) = slot.username.zip(slot.password)?;
                     let route =
                         snapshot.route_for_account(input, (!slot.is_root).then_some(slot.name.as_ref())).ok()?;
@@ -386,6 +462,8 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                         exp_date: slot.exp_date,
                         max_connections: slot.max_connections,
                         sync_max_connections: input.has_flag(crate::model::ConfigInputFlags::SyncMaxConnections),
+                        sync_exp_date,
+                        renewable,
                         panel: Arc::clone(&panel),
                         proxy_route: Some(route),
                     })
@@ -491,14 +569,15 @@ async fn fetch_account(
         exp_date,
     };
     // Panels report arbitrary limits for blocked accounts; the last good one stays for a renewal.
-    let max_connections = if observation.is_blocked() { None } else { parse_max_connections(&value) };
-    if status.is_some() || exp_date.is_some() {
+    let usable = !observation.is_blocked();
+    let max_connections = if usable { parse_max_connections(&value) } else { None };
+    if !account.renewable && (status.is_some() || exp_date.is_some()) {
         let _ = app_state.active_provider.observe_account(observation);
     }
     if exp_date.is_none() && max_connections.is_none() {
         return Err(FetchError::Account);
     }
-    Ok(FetchedAccount { exp_date, max_connections })
+    Ok(FetchedAccount { exp_date, max_connections, usable })
 }
 
 /// The connection limit in the account info, a number or a numeric string. `0` means unlimited in
@@ -645,6 +724,8 @@ mod tests {
             exp_date: None,
             max_connections: 1,
             sync_max_connections: false,
+            sync_exp_date: false,
+            renewable: false,
             panel: Arc::from("http://panel.example"),
             proxy_route: None,
         }
@@ -882,6 +963,90 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn expiry_sync_queries_a_far_expiry_and_a_switched_on_option_does_not_wait(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let (url, requests) =
+            fake_panel(r#"{"user_info":{"exp_date":"4102444801","status":"Active","max_connections":"4"}}"#).await?;
+        let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+        let now = chrono::Utc::now().timestamp();
+        let account = Account { sync_exp_date: true, ..far_account(&url, false)? };
+        let key = account_key(&account);
+
+        // Queried a moment ago, but not for this option.
+        let mut state = ExpiryState { last_attempt: HashMap::from([(key.clone(), now)]), ..ExpiryState::default() };
+        fetch_due(&app, std::slice::from_ref(&account), &mut state).await;
+        assert_eq!(count(), 1);
+        assert_eq!(state.pending_expiry.get(&key), Some(&4_102_444_801));
+        assert!(state.pending_connections.is_empty(), "the limit was not asked for");
+
+        state.panel_last_attempt.clear();
+        assert!(!super::prune_state(&mut state, std::slice::from_ref(&account), now));
+        fetch_due(&app, std::slice::from_ref(&account), &mut state).await;
+        assert_eq!(count(), 1, "the option was on already, the next query waits a day");
+
+        let switched_off = Account { sync_exp_date: false, ..far_account(&url, false)? };
+        assert!(super::prune_state(&mut state, &[switched_off], now));
+        assert!(state.synced_with.is_empty(), "switching it on again asks again");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_usable_answer_renews_a_disabled_account() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        for (body, renewed) in [
+            (r#"{"user_info":{"exp_date":"4102444800","status":"Active"}}"#, Some(4_102_444_800)),
+            (r#"{"user_info":{"exp_date":"4102444800","status":"Banned"}}"#, None),
+            (r#"{"user_info":{"exp_date":"60","status":"Active"}}"#, None),
+        ] {
+            let (url, _) = fake_panel(body).await?;
+            let account =
+                Account { sync_exp_date: true, renewable: true, exp_date: Some(50), ..far_account(&url, false)? };
+            let mut state = ExpiryState::default();
+            fetch_due(&app, std::slice::from_ref(&account), &mut state).await;
+            assert_eq!(state.pending_renewals.get(&account_key(&account)).copied(), renewed, "{body}");
+            assert!(state.pending_expiry.is_empty(), "never stored without enabling the account");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_is_collected_only_after_it_expired() -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::provider_account_state::tests::{enable_sync, fixture};
+        let (_dir, app, _path) = fixture(false).await?;
+        let disable_alias = |exp_date: Option<i64>| {
+            app.app_config.sources.rcu(|sources| {
+                let mut next = (**sources).clone();
+                Arc::make_mut(&mut next.inputs[0]).aliases = Some(vec![crate::model::ConfigInputAlias {
+                    id: 2,
+                    name: Arc::from("alias"),
+                    url: "http://provider".to_string(),
+                    username: Some("user2".to_string()),
+                    password: Some("pass2".to_string()),
+                    priority: 0,
+                    max_connections: 0,
+                    exp_date,
+                    enabled: false,
+                    stalker: None,
+                    account_disabled_reason: None,
+                }]);
+                next
+            });
+        };
+        let collected = || super::collect_accounts(&app).iter().filter(|account| account.renewable).count();
+
+        disable_alias(Some(50));
+        assert_eq!(collected(), 0, "the option is off");
+        enable_sync(&app);
+        assert_eq!(collected(), 1);
+        disable_alias(Some(4_102_444_800));
+        assert_eq!(collected(), 0, "disabled for another reason");
+        Ok(())
+    }
+
     #[test]
     fn an_unchanged_limit_clears_an_older_pending_one() {
         let synced = Account { sync_max_connections: true, max_connections: 2, ..account("pass") };
@@ -897,9 +1062,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_limit_reaches_the_configuration() -> Result<(), Box<dyn std::error::Error>> {
-        use super::super::provider_account_state::tests::{enable_limit_sync, fixture};
+        use super::super::provider_account_state::tests::{enable_sync, fixture};
         let (_dir, app, path) = fixture(false).await?;
-        enable_limit_sync(&app);
+        enable_sync(&app);
         let accounts = super::collect_accounts(&app);
         assert_eq!(accounts.len(), 1);
         assert!(accounts[0].sync_max_connections);
@@ -907,7 +1072,7 @@ mod tests {
         state.pending_connections.insert(account_key(&accounts[0]), 5);
         let mut next = tokio::time::Instant::now();
 
-        assert!(super::persist_pending_limits(&app, &accounts, &mut state, &mut next).await);
+        assert!(super::persist_pending_values(&app, &accounts, &mut state, &mut next).await);
 
         assert!(state.pending_connections.is_empty());
         assert_eq!(app.app_config.sources.load().inputs[0].max_connections, 5);

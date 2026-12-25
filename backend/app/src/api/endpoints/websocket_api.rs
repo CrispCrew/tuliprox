@@ -337,14 +337,14 @@ fn handle_active_provider_count_request(
         if token_data.claims.permissions.contains(Permission::SystemRead)
             && set_websocket_auth(mem, auth_token, &token_data.claims)
         {
-            let connections = app_state.active_provider.get_provider_connections_count();
+            let connections = app_state.active_provider.slots_in_use().values().sum();
             ProtocolMessage::ActiveProviderCountResponse(connections)
         } else {
             ProtocolMessage::Unauthorized
         }
     } else {
         set_no_auth_websocket_identity(mem, Some(TOKEN_NO_AUTH.to_string()));
-        let connections = app_state.active_provider.get_provider_connections_count();
+        let connections = app_state.active_provider.slots_in_use().values().sum();
         ProtocolMessage::ActiveProviderCountResponse(connections)
     }
 }

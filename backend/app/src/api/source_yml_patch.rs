@@ -61,6 +61,14 @@ pub(crate) enum SourcesYmlPatch {
         identity: shared::model::ProviderAccountIdentity,
         max_connections: u16,
     },
+    /// Stores the new expiration of a renewed account and enables it again. Nothing changes when
+    /// the account is gone or has other credentials by now.
+    SetRenewedAccount {
+        input_name: Arc<str>,
+        account_name: Arc<str>,
+        identity: shared::model::ProviderAccountIdentity,
+        exp_date: i64,
+    },
     SetFetchedExpiry {
         input_name: Arc<str>,
         account_name: Arc<str>,
@@ -444,6 +452,27 @@ fn apply_account_source_patch(
             };
             if let Some(limit) = limit {
                 changed |= std::mem::replace(limit, *max_connections) != *max_connections;
+            }
+        }
+        SourcesYmlPatch::SetRenewedAccount { input_name, account_name, identity, exp_date } => {
+            if document_account_identity(doc, input_name, account_name) != Some(*identity) {
+                return Ok(false);
+            }
+            let Some(input) = doc.inputs.iter_mut().find(|input| input.name == *input_name) else {
+                return Ok(false);
+            };
+            if input.name == *account_name {
+                changed |= input.account_disabled || input.exp_date != Some(*exp_date);
+                input.exp_date = Some(*exp_date);
+                input.account_disabled = false;
+                input.account_disabled_reason = None;
+            } else if let Some(alias) =
+                input.aliases.iter_mut().flatten().find(|alias| alias.name == *account_name)
+            {
+                changed |= !alias.enabled || alias.exp_date != Some(*exp_date);
+                alias.exp_date = Some(*exp_date);
+                alias.enabled = true;
+                alias.account_disabled_reason = None;
             }
         }
         SourcesYmlPatch::SetFetchedExpiry { input_name, account_name, exp_date, disable } => {

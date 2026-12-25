@@ -744,6 +744,8 @@ pub struct ProviderLineupManager {
     /// on transition rather than once per allocation.
     served_priority_group: DashMap<Arc<str>, usize>,
     pub account_health_changed: tokio::sync::Notify,
+    /// Signalled when the connection count of an account changed.
+    pub connection_usage_changed: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug)]
@@ -759,7 +761,9 @@ impl ProviderLineupManager {
         event_manager: &Arc<EventManager>,
     ) -> Self {
         let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
-        let lineups = inputs.iter().map(|i| Self::create_lineup(i, &provider_connections, event_manager)).collect();
+        let connection_usage_changed = Arc::new(tokio::sync::Notify::new());
+        let lineups =
+            inputs.iter().map(|i| Self::create_lineup(i, &provider_connections, &connection_usage_changed)).collect();
         Self {
             grace_period_millis: AtomicU64::new(grace_period_options.period_millis),
             grace_period_timeout_secs: AtomicU64::new(grace_period_options.timeout_secs),
@@ -768,19 +772,20 @@ impl ProviderLineupManager {
             event_manager: Arc::clone(event_manager),
             served_priority_group: DashMap::new(),
             account_health_changed: tokio::sync::Notify::new(),
+            connection_usage_changed,
         }
     }
 
     fn create_lineup(
         cfg_input: &ConfigInput,
         provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
-        event_manager: &Arc<EventManager>,
+        usage_changed: &Arc<tokio::sync::Notify>,
     ) -> ProviderLineup {
-        let event_manager = Arc::clone(event_manager);
+        // The count of open connections drops to zero between the requests of an HLS playback
+        // while the slot is still held, so the event is sent by whoever knows the held slots.
+        let usage_changed = Arc::clone(usage_changed);
         let on_connection_change: ProviderConnectionChangeCallback =
-            Arc::new(move |name: &Arc<str>, connections: usize| {
-                event_manager.send_event(EventMessage::ActiveProvider(Arc::clone(name), connections));
-            });
+            Arc::new(move |_name: &Arc<str>, _connections: usize| usage_changed.notify_one());
 
         if cfg_input.has_enabled_aliases() {
             ProviderLineup::Multi(MultiProviderLineup::new(cfg_input, provider_connections, &on_connection_change))
@@ -1015,7 +1020,7 @@ impl ProviderLineupManager {
 
         let mut new_lineups: Vec<ProviderLineup> = Vec::with_capacity(new_inputs.len());
         for input in &new_inputs {
-            new_lineups.push(Self::create_lineup(input, &self.provider_connections, &self.event_manager));
+            new_lineups.push(Self::create_lineup(input, &self.provider_connections, &self.connection_usage_changed));
         }
 
         debug_if_enabled!("inputs {}", sanitize_sensitive_info(&display_vec(&new_inputs)));
@@ -1059,20 +1064,8 @@ impl ProviderLineupManager {
             conn.current_connections = count;
         }
 
-        // 3. Broadcast status updates to the UI/Event system.
-        // We drop the snapshot before GC to ensure Arc counts are accurate.
-        {
-            let snapshot: Vec<_> =
-                self.provider_connections.iter().map(|e| (e.key().clone(), Arc::clone(e.value()))).collect();
-
-            for (name, conn_lock) in snapshot {
-                let count = match conn_lock.read() {
-                    Ok(guard) => guard.current_connections,
-                    Err(poisoned) => poisoned.into_inner().current_connections,
-                };
-                self.event_manager.send_event(EventMessage::ActiveProvider(name, count));
-            }
-        }
+        // 3. Let the UI/Event system know that the counts changed.
+        self.connection_usage_changed.notify_one();
 
         // 4. Garbage Collection: Remove providers that are neither in the current config
         // nor referenced by any active stream allocations.

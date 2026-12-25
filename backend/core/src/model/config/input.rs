@@ -61,7 +61,8 @@ create_bitset!(
     ProbeVod,
     ProbeLive,
     StalkerBulkEpg,
-    SyncMaxConnections
+    SyncMaxConnections,
+    SyncExpDate
 );
 
 #[derive(Debug, Clone)]
@@ -213,6 +214,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             (probe_live, ProbeLive),
             (stalker_bulk_epg, StalkerBulkEpg),
             (sync_max_connections, SyncMaxConnections),
+            (sync_exp_date, SyncExpDate),
         );
 
         Self {

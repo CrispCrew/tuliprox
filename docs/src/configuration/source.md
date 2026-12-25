@@ -336,6 +336,7 @@ specific provider.
 | `xtream_live_stream_use_prefix`              | Bool     | `true`          | Injects the `/live/` prefix into URLs.                                                                                                                                                                                                                                                                                         |
 | `disable_hls_streaming`                      | Bool     | `false`         | Rewrites live `.m3u8` requests to `.ts` and bypasses Tuliprox HLS handling.                                                                                                                                                                                                                                                    |
 | `sync_max_connections`                       | Bool     | `false`         | Xtream only: takes `max_connections` of the input and its aliases from the provider. See [Connection limit from the provider](#connection-limit-from-the-provider).                                                                                                                                                            |
+| `sync_exp_date`                              | Bool     | `false`         | Xtream only: takes `exp_date` of the input and its aliases from the provider and enables renewed accounts again. See [Expiration date from the provider](#expiration-date-from-the-provider).                                                                                                                                  |
 | `flussonic_hls_catchup`                      | String   | `native`        | M3U Flussonic HLS catch-up mode: `native` or `bounded_archive`. See below.                                                                                                                                                                                                                                                     |
 | `flussonic_hls_catchup_max_duration_secs`    | Int      | `14400`         | Maximum origin window in seconds for generated `bounded_archive` sources (1-604800). Longer player ranges are capped; explicit sources and native streams are unaffected.                                                                                                                                                      |
 | `user_agent_stream_index`                    | Bool     | `false`         | Appends a process-local stream index to upstream `User-Agent` requests (e.g. `VLC/3.0 42`), keeping it stable for the session.                                                                                                                                                                                                 |
@@ -1389,6 +1390,22 @@ inputs:
 * A limit you enter by hand is replaced by the next check.
 * A missing or invalid limit and `0` are ignored, and so is the limit of an expired or blocked account.
 * A lower limit only holds back new streams. Running streams are not stopped.
+* Switching the option on queries the accounts right away, spaced by the panel interval, also when they were queried
+  within the last 24 hours.
+
+#### Expiration date from the provider
+
+Without this option the expiration of an account is only refreshed from three days before it ends, and an account that
+Tuliprox disabled after it expired stays disabled when it is renewed. With `options.sync_exp_date: true` on an Xtream
+input:
+
+* The expiration of the root and of every alias is taken from the provider once every 24 hours, also when it is far
+  away. A renewal ahead of time is noticed this way.
+* An account that is disabled and whose stored `exp_date` has passed is queried too. When the provider reports it as
+  usable with a new expiration, Tuliprox stores the date and enables the account again.
+* An account that is disabled while its `exp_date` is ahead or missing stays disabled and is not queried for this, as
+  does every account with `account_disabled_reason: manual`.
+* Switching the option on queries the accounts right away, like `sync_max_connections`. Both options share one query.
 
 ---
 

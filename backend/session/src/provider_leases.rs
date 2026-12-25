@@ -1062,6 +1062,15 @@ impl ProviderLeaseTable {
             .count()
     }
 
+    /// Provider and owner of every lease that holds a slot back for its playback.
+    pub fn reserving_owners(&self) -> Vec<(Arc<str>, Arc<str>)> {
+        self.leases
+            .values()
+            .filter(|lease| lease.reserves_capacity())
+            .map(|lease| (Arc::clone(&lease.provider_name), Arc::clone(&lease.owner)))
+            .collect()
+    }
+
     /// Earliest instant at which any lease may expire and release reserved capacity.
     pub fn next_expiry(&self) -> Option<TokioInstant> { self.expirations.first().map(|(deadline, _)| *deadline) }
 

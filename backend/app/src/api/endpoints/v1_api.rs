@@ -64,8 +64,9 @@ pub async fn create_status_check(app_state: &Arc<AppState>) -> StatusCheck {
         (user_count, connection_count, active_user.panel_streams().await)
     };
 
+    let slots_in_use = app_state.active_provider.slots_in_use();
     let active_provider_connections =
-        app_state.active_provider.active_connections().map(|c| c.into_iter().collect::<BTreeMap<_, _>>());
+        (!slots_in_use.is_empty()).then(|| slots_in_use.into_iter().collect::<BTreeMap<_, _>>());
 
     StatusCheck {
         status: "ok".to_string(),

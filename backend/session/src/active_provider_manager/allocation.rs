@@ -996,6 +996,45 @@ impl ActiveProviderManager {
 
     pub fn active_connections(&self) -> Option<HashMap<Arc<str>, usize>> { self.providers.active_connections() }
 
+    /// The slots in use per account: its open connections, and the slots that playbacks hold
+    /// without one. An HLS playback opens a connection per request and holds its slot in between.
+    pub fn slots_in_use(&self) -> HashMap<Arc<str>, usize> {
+        let mut slots = self.providers.active_connections().unwrap_or_default();
+        let reserving = {
+            let mut leases = self.write_leases();
+            Self::prune_expired_leases(&mut leases);
+            leases.reserving_owners()
+        };
+        // The owner of an open connection is counted with it, its lease is the same slot.
+        let mut connected = HashMap::<Arc<str>, HashSet<Arc<str>>>::new();
+        for (provider, owner) in reserving {
+            let owners =
+                connected.entry(Arc::clone(&provider)).or_insert_with(|| self.active_reservation_owners(&provider));
+            if !owners.contains(&owner) {
+                *slots.entry(provider).or_insert(0) += 1;
+            }
+        }
+        slots
+    }
+
+    /// The accounts whose slots in use differ from `published`, which is brought up to date.
+    pub fn take_slot_changes(&self, published: &mut HashMap<Arc<str>, usize>) -> Vec<(Arc<str>, usize)> {
+        let current = self.slots_in_use();
+        let mut changes: Vec<_> = published
+            .keys()
+            .filter(|name| !current.contains_key(*name))
+            .map(|name| (Arc::clone(name), 0))
+            .chain(current.iter().map(|(name, count)| (Arc::clone(name), *count)))
+            .filter(|(name, count)| published.get(name).copied().unwrap_or(0) != *count)
+            .collect();
+        changes.sort();
+        *published = current;
+        changes
+    }
+
+    /// Resolves when the connections of an account changed. A held slot ends without a signal.
+    pub async fn connection_usage_changed(&self) { self.providers.connection_usage_changed.notified().await; }
+
     pub fn is_exhausted(&self, provider_name: &Arc<str>) -> bool { self.providers.is_exhausted(provider_name) }
 
     pub fn register_body_owner(&self, alloc_id: AllocationId) -> bool {

@@ -102,6 +102,7 @@ const LABEL_XTREAM_LIVE_STREAM_USE_PREFIX: &str = "LABEL.LIVE_STREAM_USE_PREFIX"
 const LABEL_XTREAM_LIVE_STREAM_WITHOUT_EXTENSION: &str = "LABEL.LIVE_STREAM_WITHOUT_EXTENSION";
 const LABEL_DISABLE_HLS_STREAMING: &str = "LABEL.DISABLE_HLS_STREAMING";
 const LABEL_SYNC_MAX_CONNECTIONS: &str = "LABEL.SYNC_MAX_CONNECTIONS";
+const LABEL_SYNC_EXP_DATE: &str = "LABEL.SYNC_EXP_DATE";
 const LABEL_USER_AGENT_STREAM_INDEX: &str = "LABEL.USER_AGENT_STREAM_INDEX";
 const LABEL_FLUSSONIC_HLS_AUDIO_TRACKS: &str = "LABEL.FLUSSONIC_HLS_AUDIO_TRACKS";
 const LABEL_RESOLVE_TMDB: &str = "LABEL.RESOLVE_TMDB";
@@ -488,6 +489,7 @@ generate_form_reducer!(
       XtreamLiveStreamWithoutExtension => xtream_live_stream_without_extension: bool,
       DisableHlsStreaming => disable_hls_streaming: bool,
       SyncMaxConnections => sync_max_connections: bool,
+      SyncExpDate => sync_exp_date: bool,
       FlussonicHlsCatchup => flussonic_hls_catchup: FlussonicHlsCatchup,
       FlussonicHlsCatchupMaxDurationSecs => flussonic_hls_catchup_max_duration_secs: u32,
       UserAgentStreamIndex => user_agent_stream_index: bool,

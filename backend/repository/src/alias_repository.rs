@@ -91,6 +91,8 @@ pub struct BatchAccountStateUpdate {
     pub disable: bool,
     /// New connection limit of the account; `None` leaves the row's limit alone.
     pub max_connections: Option<u16>,
+    /// Enables a disabled row again; not together with `disable`.
+    pub enable: bool,
 }
 
 pub fn compare_alias_exp_date_with_order(
@@ -916,6 +918,9 @@ pub async fn csv_patch_batch_update_account_states(
             }
             matched.push(update.identity);
             changed |= patch_csv_expiry_and_limit(&mut values, &columns, update);
+            if update.enable {
+                changed |= enable_csv_row(&mut values, &columns);
+            }
             if update.disable {
                 // Resolve env placeholders for the decision only; the raw field stays untouched
                 // unless the disable itself has to write it.
@@ -963,6 +968,18 @@ fn patch_csv_expiry_and_limit(values: &mut [String], columns: &[String], update:
         // Resolved for the comparison only, so a placeholder with the right value stays.
         if resolve_env_var(values[index].trim()).trim().parse::<u16>() != Ok(limit) {
             values[index] = limit.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Enables a row and drops its disable reason; returns whether the row changed.
+fn enable_csv_row(values: &mut [String], columns: &[String]) -> bool {
+    let mut changed = clear_csv_disable_reason(values, columns);
+    if let Some(index) = columns.iter().position(|column| column == FIELD_ENABLED) {
+        if !str_to_bool(resolve_env_var(values[index].trim()).trim()) {
+            values[index] = "1".to_string();
             changed = true;
         }
     }
@@ -1228,6 +1245,7 @@ mod tests {
             exp_date: Some(2_000_000_000),
             disable: false,
             max_connections: None,
+            enable: false,
         };
         let result = csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1341,6 +1359,7 @@ acct;user;pass;http://p.example:8080;1;2020-01-01 00:00:00;manual\n";
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
         let result = csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1390,6 +1409,7 @@ acct-zero;user2;pass2;http://p.example:8080;0;2020-01-01 00:00:00;manual\n";
                 exp_date: Some(2_000_000_000),
                 disable: true,
                 max_connections: None,
+                enable: false,
             },
             BatchAccountStateUpdate {
                 identity: ProviderAccountIdentity::new("provider/acct-zero", None, None),
@@ -1400,6 +1420,7 @@ acct-zero;user2;pass2;http://p.example:8080;0;2020-01-01 00:00:00;manual\n";
                 exp_date: Some(2_000_000_000),
                 disable: true,
                 max_connections: None,
+                enable: false,
             },
         ];
         let result = csv_patch_batch_update_account_states(
@@ -1455,6 +1476,7 @@ acct-env;user;pass;http://p.example:8080;${env:TULIPROX_TEST_CSV_ENABLED_9Z};202
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
         let result = csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1496,6 +1518,7 @@ acct-env;user;pass;http://p.example:8080;${env:TULIPROX_TEST_CSV_ENABLED_PADDED_
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
         let result = csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1747,6 +1770,7 @@ missing;missing-user;missing-pass;http://missing.example;1;\n",
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
 
         let CsvAccountPatchResult { changed, matched: updated } = csv_patch_batch_update_account_states(
@@ -1780,6 +1804,7 @@ missing;missing-user;missing-pass;http://missing.example;1;\n",
             exp_date: None,
             disable: true,
             max_connections: None,
+            enable: false,
         }];
         let result = super::csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1842,6 +1867,7 @@ url;other;other;http://third/get.php?username=user&password=pass;0;2;\n";
             exp_date: None,
             disable: true,
             max_connections: None,
+            enable: false,
         };
         let receipt = super::csv_patch_batch_update_account_states(
             InputType::XtreamBatch,
@@ -1874,6 +1900,7 @@ input_1;${env:PATH};${env:XTREAM_PASSWORD};http://provider.tv;1;1;0;2028-11-23 1
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
 
         csv_patch_batch_update_account_states(
@@ -1908,6 +1935,7 @@ input_1;user;password;http://provider.tv;1;0;keep-me;old-enabled;old-expiry;trai
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
 
         csv_patch_batch_update_account_states(
@@ -1938,6 +1966,7 @@ input_1;user;password;http://provider.tv;1;0;keep-me;old-enabled;old-expiry;trai
             exp_date: Some(2_000_000_000),
             disable: true,
             max_connections: None,
+            enable: false,
         };
 
         let CsvAccountPatchResult { changed, matched: updated } = csv_patch_batch_update_account_states(

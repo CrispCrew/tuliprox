@@ -66,6 +66,7 @@ pub fn InputOptions(props: &InputOptionsProps) -> Html {
                     || options.xtream_live_stream_without_extension
                     || options.disable_hls_streaming
                     || options.sync_max_connections
+                    || options.sync_exp_date
                     || options.resolve_tmdb
                     || !options.resolve_background
                     || options.resolve_series
@@ -89,6 +90,7 @@ pub fn InputOptions(props: &InputOptionsProps) -> Html {
                         (options.xtream_live_stream_without_extension, "LABEL.LIVE_STREAM_WITHOUT_EXTENSION"),
                         (options.disable_hls_streaming, "LABEL.DISABLE_HLS_STREAMING"),
                         (options.sync_max_connections, "LABEL.SYNC_MAX_CONNECTIONS"),
+                        (options.sync_exp_date, "LABEL.SYNC_EXP_DATE"),
                         (options.resolve_tmdb, "LABEL.RESOLVE_TMDB"),
                     ],
                     vec![

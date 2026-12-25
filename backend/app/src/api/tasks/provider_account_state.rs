@@ -191,6 +191,7 @@ async fn persist_group(
                 exp_date: observation.exp_date,
                 disable: observation.is_persistent_block(),
                 max_connections: None,
+                enable: false,
             });
         }
         accepted.push((observation, to_file));
@@ -248,22 +249,44 @@ async fn persist_group(
     }
 }
 
-/// Connection limit a provider reported for one account.
+/// A value a provider reported for one account, taken over because its input asks for the sync.
 #[derive(Debug, Clone)]
-pub(super) struct ReportedConnectionLimit {
+pub(super) struct ReportedAccountValue {
     pub name: Arc<str>,
     pub identity: shared::model::ProviderAccountIdentity,
-    pub max_connections: u16,
+    pub value: AccountValue,
 }
 
-/// Applies a reported limit to the running provider pool and stores it in the file of the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccountValue {
+    MaxConnections(u16),
+    /// New expiration of an account that expired and was disabled; it is enabled again.
+    Renewal(i64),
+}
+
+impl AccountValue {
+    const fn required_flag(self) -> ConfigInputFlags {
+        match self {
+            Self::MaxConnections(_) => ConfigInputFlags::SyncMaxConnections,
+            Self::Renewal(_) => ConfigInputFlags::SyncExpDate,
+        }
+    }
+}
+
+/// An account that was disabled after it expired, so a renewal may enable it again. An account
+/// disabled for another reason stays disabled, its stored expiration is still ahead or missing.
+pub(super) fn is_renewable(slot: &shared::model::InputAccountSlotDto<'_>, now: i64) -> bool {
+    !slot.account_enabled && !slot.manually_disabled && slot.exp_date.is_some_and(|expiry| expiry <= now)
+}
+
+/// Applies a reported value to the running provider pool and stores it in the file of the account.
 ///
 /// Running streams keep their connection; a lower limit only holds back new ones. Without
 /// permission to write the file on its own, only the running configuration changes. An account
 /// that is gone, has other credentials or no longer asks for the sync is left alone.
-pub(super) async fn persist_connection_limit(
+pub(super) async fn persist_reported_value(
     app_state: &Arc<AppState>,
-    reported: &ReportedConnectionLimit,
+    reported: &ReportedAccountValue,
 ) -> Result<(), TuliproxError> {
     let sources = app_state.app_config.sources.load_full();
     let Some(owner) = find_owner(&sources, &reported.name) else { return Ok(()) };
@@ -276,7 +299,7 @@ pub(super) async fn persist_connection_limit(
     // Looked up again under the lock, a save may have changed the account meanwhile.
     let sources = app_state.app_config.sources.load_full();
     let Some(input) = find_owner(&sources, &reported.name)
-        .filter(|input| input.t_batch_url == batch && input.has_flag(ConfigInputFlags::SyncMaxConnections))
+        .filter(|input| input.t_batch_url == batch && input.has_flag(reported.value.required_flag()))
     else {
         return Ok(());
     };
@@ -284,27 +307,39 @@ pub(super) async fn persist_connection_limit(
     if shared::model::ProviderAccountIdentity::new(slot.url, slot.username, slot.password) != reported.identity {
         return Ok(());
     }
-    let previous = slot.max_connections;
-    let limit_patch = SourcesYmlPatch::SetFetchedMaxConnections {
-        input_name: Arc::clone(&input.name),
-        account_name: Arc::clone(&reported.name),
-        identity: reported.identity,
-        max_connections: reported.max_connections,
+    let (input_name, account_name) = (Arc::clone(&input.name), Arc::clone(&reported.name));
+    let identity = reported.identity;
+    let value_patch = match reported.value {
+        AccountValue::MaxConnections(max_connections) => {
+            SourcesYmlPatch::SetFetchedMaxConnections { input_name, account_name, identity, max_connections }
+        }
+        AccountValue::Renewal(exp_date) => {
+            if !is_renewable(&slot, chrono::Utc::now().timestamp()) {
+                return Ok(());
+            }
+            SourcesYmlPatch::SetRenewedAccount { input_name, account_name, identity, exp_date }
+        }
     };
-    apply_runtime_source_patches(&app_state.app_config, std::slice::from_ref(&limit_patch))?;
-    app_state.active_provider.update_config(&app_state.app_config);
-    if previous != reported.max_connections {
-        log::info!(
-            "Provider account {}: max_connections changed from {previous} to {}",
+    apply_runtime_source_patches(&app_state.app_config, std::slice::from_ref(&value_patch))?;
+    match reported.value {
+        AccountValue::MaxConnections(limit) if limit != slot.max_connections => log::info!(
+            "Provider account {}: max_connections changed from {} to {limit}",
             reported.name,
-            reported.max_connections
-        );
+            slot.max_connections
+        ),
+        AccountValue::MaxConnections(_) => {}
+        AccountValue::Renewal(_) => {
+            // The pool still remembers the account as expired.
+            app_state.active_provider.reset_account_health(&reported.name);
+            log::info!("Provider account {} was renewed and is enabled again", reported.name);
+        }
     }
-    if !auto_write_allowed(&app_state.app_config, &path, "provider connection limits") {
+    app_state.active_provider.update_config(&app_state.app_config);
+    if !auto_write_allowed(&app_state.app_config, &path, "values of provider accounts") {
         return Ok(());
     }
     if batch.is_none() {
-        execute_source_yml_patches_locked(&app_state.app_config, &path, &[limit_patch], &guard).await?;
+        execute_source_yml_patches_locked(&app_state.app_config, &path, &[value_patch], &guard).await?;
         return Ok(());
     }
     let update = BatchAccountStateUpdate {
@@ -313,9 +348,16 @@ pub(super) async fn persist_connection_limit(
         username: slot.username.map(ToString::to_string),
         password: slot.password.map(ToString::to_string),
         url: Some(slot.url.to_string()),
-        exp_date: None,
+        exp_date: match reported.value {
+            AccountValue::Renewal(exp_date) => Some(exp_date),
+            AccountValue::MaxConnections(_) => None,
+        },
         disable: false,
-        max_connections: Some(reported.max_connections),
+        max_connections: match reported.value {
+            AccountValue::MaxConnections(limit) => Some(limit),
+            AccountValue::Renewal(_) => None,
+        },
+        enable: matches!(reported.value, AccountValue::Renewal(_)),
     };
     let receipt =
         csv_patch_batch_update_account_states(app_state, &guard, InputType::XtreamBatch, &path, &[update]).await?;
@@ -414,13 +456,14 @@ pub(super) mod tests {
         Ok((dir, app, path))
     }
 
-    pub(in crate::api::tasks) fn enable_limit_sync(app: &AppState) {
+    pub(in crate::api::tasks) fn enable_sync(app: &AppState) {
         app.app_config.sources.rcu(|sources| {
             let mut next = (**sources).clone();
             for input in &mut next.inputs {
                 Arc::make_mut(input).options = Some(crate::model::ConfigInputOptions::from(
                     &shared::model::ConfigInputOptionsDto {
                         sync_max_connections: true,
+                        sync_exp_date: true,
                         ..shared::model::ConfigInputOptionsDto::default()
                     },
                 ));
@@ -429,11 +472,11 @@ pub(super) mod tests {
         });
     }
 
-    fn reported(name: &str, user: &str, pass: &str, max_connections: u16) -> ReportedConnectionLimit {
-        ReportedConnectionLimit {
+    fn reported(name: &str, user: &str, pass: &str, max_connections: u16) -> ReportedAccountValue {
+        ReportedAccountValue {
             name: Arc::from(name),
             identity: shared::model::ProviderAccountIdentity::new("http://provider", Some(user), Some(pass)),
-            max_connections,
+            value: AccountValue::MaxConnections(max_connections),
         }
     }
 
@@ -445,13 +488,13 @@ pub(super) mod tests {
     async fn a_reported_limit_is_applied_and_stored_per_account() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, app, path) = fixture(false).await?;
         with_alias(&app, &path, YAML_WITH_ALIAS).await?;
-        enable_limit_sync(&app);
+        enable_sync(&app);
 
-        persist_connection_limit(&app, &reported("root", "user", "pass", 3)).await?;
-        persist_connection_limit(&app, &reported("alias", "user2", "pass2", 5)).await?;
+        persist_reported_value(&app, &reported("root", "user", "pass", 3)).await?;
+        persist_reported_value(&app, &reported("alias", "user2", "pass2", 5)).await?;
         assert_eq!(runtime_limits(&app), vec![3, 5]);
 
-        persist_connection_limit(&app, &reported("root", "user", "pass", 2)).await?;
+        persist_reported_value(&app, &reported("root", "user", "pass", 2)).await?;
         assert_eq!(runtime_limits(&app), vec![2, 5], "a lower limit is taken over too");
         let dto: shared::model::SourcesConfigDto = serde_saphyr::from_str(&tokio::fs::read_to_string(&path).await?)?;
         assert_eq!(dto.inputs[0].max_connections, 2);
@@ -463,10 +506,10 @@ pub(super) mod tests {
     async fn a_reported_limit_is_stored_in_the_alias_csv() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, app, path) = fixture(true).await?;
         with_alias(&app, &path, CSV_WITH_ALIAS).await?;
-        enable_limit_sync(&app);
+        enable_sync(&app);
 
-        persist_connection_limit(&app, &reported("alias", "user2", "pass2", 4)).await?;
-        persist_connection_limit(&app, &reported("root", "user", "pass", 2)).await?;
+        persist_reported_value(&app, &reported("alias", "user2", "pass2", 4)).await?;
+        persist_reported_value(&app, &reported("root", "user", "pass", 2)).await?;
 
         assert_eq!(runtime_limits(&app), vec![2, 4]);
         let (_, aliases) =
@@ -476,17 +519,115 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn edit_accounts(app: &AppState, edit: impl Fn(&mut ConfigInput)) {
+        app.app_config.sources.rcu(|sources| {
+            let mut next = (**sources).clone();
+            next.inputs.iter_mut().for_each(|input| edit(Arc::make_mut(input)));
+            next
+        });
+        app.active_provider.update_config(&app.app_config);
+    }
+
+    fn renewal(name: &str, user: &str, pass: &str) -> ReportedAccountValue {
+        ReportedAccountValue { value: AccountValue::Renewal(RENEWED), ..reported(name, user, pass, 0) }
+    }
+
+    fn account_states(app: &AppState) -> Vec<(bool, Option<i64>)> {
+        let sources = app.app_config.sources.load();
+        sources.inputs[0].account_slots().map(|slot| (slot.account_enabled, slot.exp_date)).collect()
+    }
+
+    /// 2100-01-01 00:00:00 UTC
+    const RENEWED: i64 = 4_102_444_800;
+
+    fn expire_and_disable(input: &mut ConfigInput) {
+        input.account_disabled = true;
+        input.exp_date = Some(50);
+        for alias in input.aliases.iter_mut().flatten() {
+            alias.enabled = false;
+            alias.exp_date = Some(50);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_enables_the_root_and_an_alias_again() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(false).await?;
+        let expired_root = "    password: pass\n    exp_date: 50\n    account_disabled: true\n";
+        let expired_alias = "        password: pass2\n        exp_date: 50\n        enabled: false\n";
+        let content = YAML_WITH_ALIAS
+            .replace("    password: pass\n", expired_root)
+            .replace("        password: pass2\n", expired_alias);
+        with_alias(&app, &path, &content).await?;
+        enable_sync(&app);
+        edit_accounts(&app, expire_and_disable);
+
+        persist_reported_value(&app, &renewal("alias", "user2", "pass2")).await?;
+        assert_eq!(account_states(&app), vec![(false, Some(50)), (true, Some(RENEWED))]);
+        persist_reported_value(&app, &renewal("root", "user", "pass")).await?;
+        assert_eq!(account_states(&app), vec![(true, Some(RENEWED)), (true, Some(RENEWED))]);
+
+        let dto: shared::model::SourcesConfigDto = serde_saphyr::from_str(&tokio::fs::read_to_string(&path).await?)?;
+        assert!(!dto.inputs[0].account_disabled);
+        assert_eq!(dto.inputs[0].exp_date, Some(RENEWED));
+        let alias = &dto.inputs[0].aliases.as_ref().ok_or("aliases")?[0];
+        assert!(alias.enabled);
+        assert_eq!(alias.exp_date, Some(RENEWED));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_enables_the_row_of_the_alias_csv() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(true).await?;
+        let content = CSV_WITH_ALIAS
+            .replace("alias;user2;pass2;http://provider;1;", "alias;user2;pass2;http://provider;0;1970-01-01 00:00:50");
+        with_alias(&app, &path, &content).await?;
+        enable_sync(&app);
+        edit_accounts(&app, expire_and_disable);
+
+        persist_reported_value(&app, &renewal("alias", "user2", "pass2")).await?;
+
+        let (_, aliases) =
+            crate::repository::csv_read_inputs(InputType::XtreamBatch, path.to_string_lossy().as_ref()).await?;
+        let alias = aliases.iter().find(|alias| *alias.name == *"alias").ok_or("alias row")?;
+        assert!(alias.enabled);
+        assert_eq!(alias.exp_date, Some(RENEWED));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_leaves_other_disabled_accounts_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(false).await?;
+        with_alias(&app, &path, YAML_WITH_ALIAS).await?;
+        enable_sync(&app);
+        let before = tokio::fs::read_to_string(&path).await?;
+        for (exp_date, reason) in
+            [(Some(RENEWED - 1), None), (None, None), (Some(50), Some(shared::model::AccountDisableReason::Manual))]
+        {
+            edit_accounts(&app, |input| {
+                for alias in input.aliases.iter_mut().flatten() {
+                    alias.enabled = false;
+                    alias.exp_date = exp_date;
+                    alias.account_disabled_reason = reason;
+                }
+            });
+            persist_reported_value(&app, &renewal("alias", "user2", "pass2")).await?;
+            assert_eq!(account_states(&app)[1], (false, exp_date));
+        }
+        assert_eq!(tokio::fs::read_to_string(&path).await?, before);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_reported_limit_needs_the_option_and_the_same_credentials() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, app, path) = fixture(false).await?;
         let before = (runtime_limits(&app), tokio::fs::read_to_string(&path).await?);
 
-        persist_connection_limit(&app, &reported("root", "user", "pass", 7)).await?;
+        persist_reported_value(&app, &reported("root", "user", "pass", 7)).await?;
         assert_eq!((runtime_limits(&app), tokio::fs::read_to_string(&path).await?), before, "option is off");
 
-        enable_limit_sync(&app);
-        persist_connection_limit(&app, &reported("root", "user", "old", 7)).await?;
-        persist_connection_limit(&app, &reported("gone", "user", "pass", 7)).await?;
+        enable_sync(&app);
+        persist_reported_value(&app, &reported("root", "user", "old", 7)).await?;
+        persist_reported_value(&app, &reported("gone", "user", "pass", 7)).await?;
         assert_eq!((runtime_limits(&app), tokio::fs::read_to_string(&path).await?), before);
         Ok(())
     }
@@ -494,7 +635,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_reported_limit_stays_out_of_the_file_without_auto_write() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, app, path) = fixture(false).await?;
-        enable_limit_sync(&app);
+        enable_sync(&app);
         app.app_config.config.rcu(|config| {
             let mut next = (**config).clone();
             next.config_auto_write_disabled = true;
@@ -502,7 +643,7 @@ pub(super) mod tests {
         });
         let before = tokio::fs::read_to_string(&path).await?;
 
-        persist_connection_limit(&app, &reported("root", "user", "pass", 6)).await?;
+        persist_reported_value(&app, &reported("root", "user", "pass", 6)).await?;
 
         assert_eq!(runtime_limits(&app), vec![6]);
         assert_eq!(tokio::fs::read_to_string(&path).await?, before);
